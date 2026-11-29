@@ -1,10 +1,10 @@
 import type { NextConfig } from 'next';
 import { withSentryConfig } from '@sentry/nextjs';
 
-// CSP estático — compatible con SSR, SSG y Turbopack HMR.
-// 'unsafe-inline' es suficiente para este sistema (no es banking ni salud).
-// Los nonces requieren rendering dinámico en todas las páginas, lo que
-// deshabilita caché CDN y no aporta seguridad adicional significativa aquí.
+// CSP estático compatible con páginas estáticas SSG/SSR de Next.js 16 y Checkout de Mercado Pago:
+// un nonce por petición en proxy.ts rompería la hidratación de las páginas prerenderizadas estáticamente.
+// Por ello se acotan explícitamente los orígenes permitidos en script-src, img-src, connect-src y frame-src,
+// junto con object-src 'none', base-uri 'self' y frame-ancestors 'none'.
 const isDev = process.env.NODE_ENV === 'development';
 const isPlaywrightE2E = process.env.E2E_PLAYWRIGHT === '1';
 const isPreview = process.env.VERCEL_ENV === 'preview';
@@ -13,7 +13,7 @@ const vercelLiveSources = isDev || isPreview
   : '';
 const csp = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ''}${vercelLiveSources}`,
+  `script-src 'self' 'unsafe-inline' https://sdk.mercadopago.com https://http2.mlstatic.com${isDev ? " 'unsafe-eval'" : ''}${vercelLiveSources}`,
   "style-src 'self' 'unsafe-inline'",
   // Imágenes permitidas: propio dominio, blob/data previews, Vercel Blob y activos de Mercado Pago
   "img-src 'self' blob: data: https://*.public.blob.vercel-storage.com https://*.blob.vercel-storage.com https://*.mercadopago.com https://*.mercadolibre.com",
@@ -21,7 +21,7 @@ const csp = [
   // APIs permitidas: propio dominio, Mercado Pago, Vercel Blob y Sentry ingest (global/US)
   `connect-src 'self' https://*.mercadopago.com https://*.mercadolibre.com https://*.blob.vercel-storage.com https://*.ingest.sentry.io https://*.ingest.us.sentry.io${vercelLiveSources} wss://*.vercel.live`,
   "frame-src 'self' https://www.mercadopago.com.mx https://www.mercadopago.com https://www.mercadolibre.com",
-  "frame-ancestors 'self'",
+  "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
   "object-src 'none'",

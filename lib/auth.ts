@@ -17,6 +17,36 @@ const authUrl = process.env.BETTER_AUTH_URL;
 // It contains only the hostname (no protocol), so we prepend https://.
 const vercelUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined;
 
+export const PRIVILEGED_SESSION_ROLES = new Set(['admin', 'representante', 'tesorera']);
+export const PRIVILEGED_SESSION_MAX_AGE_SECONDS = 60 * 60 * 12; // 12 horas
+export const STANDARD_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7; // 7 días
+
+export function isPrivilegedSessionUser(role?: string | null, roles?: string[] | null): boolean {
+  if (role && PRIVILEGED_SESSION_ROLES.has(role)) return true;
+  return Array.isArray(roles) && roles.some((r) => PRIVILEGED_SESSION_ROLES.has(r));
+}
+
+export function getSessionMaxAgeSeconds(role?: string | null, roles?: string[] | null): number {
+  return isPrivilegedSessionUser(role, roles)
+    ? PRIVILEGED_SESSION_MAX_AGE_SECONDS
+    : STANDARD_SESSION_MAX_AGE_SECONDS;
+}
+
+export function isPrivilegedSessionExpired(
+  sessionTimestamps: { createdAt: Date | string; updatedAt?: Date | string | null },
+  role?: string | null,
+  roles?: string[] | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!isPrivilegedSessionUser(role, roles)) return false;
+  const referenceDate = sessionTimestamps.updatedAt ?? sessionTimestamps.createdAt;
+  const referenceMs = referenceDate instanceof Date
+    ? referenceDate.getTime()
+    : new Date(referenceDate).getTime();
+  if (!Number.isFinite(referenceMs)) return true;
+  return nowMs - referenceMs > PRIVILEGED_SESSION_MAX_AGE_SECONDS * 1000;
+}
+
 function nombreCuentaValido(value: unknown): string {
   if (typeof value !== 'string' || !esNombrePersonaValido(value)) {
     throw new APIError('BAD_REQUEST', { message: NOMBRE_PERSONA_ERROR });
@@ -66,7 +96,7 @@ export const auth = betterAuth({
               opEq(row.id, newSession.userId),
               isNull(row.deletedAt),
             ),
-            columns: { id: true, role: true, fraccionamientoId: true },
+            columns: { id: true, role: true, roles: true, fraccionamientoId: true },
           });
           if (!activeUser) {
             throw new APIError('FORBIDDEN', { message: 'Cuenta no disponible' });
@@ -120,6 +150,9 @@ export const auth = betterAuth({
             await db.delete(schema.session).where(eq(schema.session.userId, newSession.userId));
           }
 
+          const maxAgeSeconds = getSessionMaxAgeSeconds(activeUser.role, activeUser.roles);
+          const expiresAt = new Date(Date.now() + maxAgeSeconds * 1000);
+
           await db.insert(schema.auditoria).values({
             actorId: newSession.userId,
             accion: 'auth.sesion_iniciada',
@@ -129,21 +162,30 @@ export const auth = betterAuth({
               ipAddress: newSession.ipAddress,
               userAgent: newSession.userAgent,
               sesionesPreviasInvalidadas: priorSessions.length,
+              ttlSegundos: maxAgeSeconds,
             },
             ip: newSession.ipAddress,
             userAgent: newSession.userAgent,
           });
+
+          return {
+            data: {
+              ...newSession,
+              expiresAt,
+            },
+          };
         },
       },
     },
   },
   // Política de sesión (SEC-04):
-  // - Expiración absoluta de 7 días con renovación deslizante cada 24 horas (updateAge).
+  // - Roles privilegiados (admin, representante, tesorera): expiración máxima de 12 horas (43200 s).
+  // - Residentes / resto de cuentas: expiración absoluta de 7 días con renovación deslizante cada 24 h (updateAge).
   // - Sin cookieCache: cada llamada a getSession() valida contra PostgreSQL, permitiendo
   //   que la invalidación de sesión única en `session.create.before` tenga efecto inmediato.
   // - Auditoría automática de sesiones concurrentes desde IP distinta en ventana de 15 min.
   session: {
-    expiresIn: 60 * 60 * 24 * 7,
+    expiresIn: STANDARD_SESSION_MAX_AGE_SECONDS,
     updateAge: 60 * 60 * 24,
   },
   rateLimit: {

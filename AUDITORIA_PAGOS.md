@@ -50,5 +50,5 @@ Alcance: Checkouts de Mercado Pago (`agua`, `servicios`, `checkout-combinado`), 
 
 - `npx tsc --noEmit`: **OK** (0 errores).
 - `npm run lint`: **OK** (0 errores; 18 advertencias preexistentes en componentes de UI, 0 en los archivos auditados/nuevos).
-- `npm test`: **OK** (80 archivos de prueba, 737 pruebas aprobadas).
+- `npm test`: **OK** (80 archivos de prueba, 741 pruebas aprobadas).
 - `npm run build` (`next build --webpack`, `cpus: 1`): **OK** (compilación y prerenderización de 38 páginas estáticas completada sin errores).

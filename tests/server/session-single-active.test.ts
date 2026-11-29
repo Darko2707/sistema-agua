@@ -34,7 +34,13 @@ vi.mock('@/lib/logger', () => ({
   },
 }));
 
-import { auth } from '@/lib/auth';
+import {
+  auth,
+  getSessionMaxAgeSeconds,
+  isPrivilegedSessionExpired,
+  PRIVILEGED_SESSION_MAX_AGE_SECONDS,
+  STANDARD_SESSION_MAX_AGE_SECONDS,
+} from '@/lib/auth';
 
 describe('HU-S4-01: Control de sesión única y anti-piratería', () => {
   const sessionBeforeHook = auth.options.databaseHooks?.session?.create?.before;
@@ -166,5 +172,70 @@ describe('HU-S4-01: Control de sesión única y anti-piratería', () => {
     };
 
     await expect(sessionBeforeHook!(newSession)).rejects.toThrow('Cuenta no disponible');
+  });
+
+  it.each(['admin', 'representante', 'tesorera'] as const)(
+    'asigna expiración de 12 horas (43200s) al iniciar sesión con rol privilegiado %s',
+    async (role) => {
+      mocks.findUser.mockResolvedValue({
+        id: `usr-${role}`,
+        role,
+        roles: [role],
+        fraccionamientoId: role === 'admin' ? null : 'fracc-1',
+        deletedAt: null,
+      });
+      mocks.findPriorSessions.mockResolvedValue([]);
+
+      const beforeMs = Date.now();
+      const result = await sessionBeforeHook!({
+        id: `sess-${role}`,
+        userId: `usr-${role}`,
+        token: `tok-${role}`,
+        expiresAt: new Date(beforeMs + STANDARD_SESSION_MAX_AGE_SECONDS * 1000),
+        createdAt: new Date(beforeMs),
+        updatedAt: new Date(beforeMs),
+      });
+
+      expect(getSessionMaxAgeSeconds(role)).toBe(PRIVILEGED_SESSION_MAX_AGE_SECONDS);
+      const expiresAt = (result as { data?: { expiresAt?: Date } })?.data?.expiresAt;
+      expect(expiresAt).toBeInstanceOf(Date);
+      const ttlSeconds = Math.round((expiresAt!.getTime() - beforeMs) / 1000);
+      expect(ttlSeconds).toBeGreaterThanOrEqual(PRIVILEGED_SESSION_MAX_AGE_SECONDS - 5);
+      expect(ttlSeconds).toBeLessThanOrEqual(PRIVILEGED_SESSION_MAX_AGE_SECONDS + 5);
+    },
+  );
+
+  it('conserva expiración de 7 días para residente estándar y detecta expiración tras 12h solo en roles privilegiados', async () => {
+    mocks.findUser.mockResolvedValue({
+      id: 'usr-res',
+      role: 'residente',
+      roles: ['residente'],
+      fraccionamientoId: 'fracc-1',
+      deletedAt: null,
+    });
+    mocks.findPriorSessions.mockResolvedValue([]);
+
+    const nowMs = Date.now();
+    const result = await sessionBeforeHook!({
+      id: 'sess-res',
+      userId: 'usr-res',
+      token: 'tok-res',
+      expiresAt: new Date(nowMs + STANDARD_SESSION_MAX_AGE_SECONDS * 1000),
+      createdAt: new Date(nowMs),
+      updatedAt: new Date(nowMs),
+    });
+
+    expect(getSessionMaxAgeSeconds('residente')).toBe(STANDARD_SESSION_MAX_AGE_SECONDS);
+    const expiresAt = (result as { data?: { expiresAt?: Date } })?.data?.expiresAt;
+    const ttlSeconds = Math.round((expiresAt!.getTime() - nowMs) / 1000);
+    expect(ttlSeconds).toBeGreaterThanOrEqual(STANDARD_SESSION_MAX_AGE_SECONDS - 5);
+
+    const hace13Horas = new Date(nowMs - 13 * 3600 * 1000);
+    const hace6Dias = new Date(nowMs - 6 * 86400 * 1000);
+
+    expect(isPrivilegedSessionExpired({ createdAt: hace13Horas, updatedAt: hace13Horas }, 'admin', ['admin'], nowMs)).toBe(true);
+    expect(isPrivilegedSessionExpired({ createdAt: hace13Horas, updatedAt: hace13Horas }, 'representante', ['representante'], nowMs)).toBe(true);
+    expect(isPrivilegedSessionExpired({ createdAt: hace13Horas, updatedAt: hace13Horas }, 'tesorera', ['tesorera'], nowMs)).toBe(true);
+    expect(isPrivilegedSessionExpired({ createdAt: hace6Dias, updatedAt: hace6Dias }, 'residente', ['residente'], nowMs)).toBe(false);
   });
 });
