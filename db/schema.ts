@@ -348,9 +348,10 @@ export const cargosServicios = pgTable('cargos_servicios', {
 }, (t) => [
   uniqueIndex('uq_cargos_servicio_periodo').on(t.perfilId, t.fraccionamientoServicioId, t.mes, t.anio),
   uniqueIndex('uq_cargos_servicios_id_tenant').on(t.id, t.fraccionamientoId),
-  // Un pago de Mercado Pago solo puede acreditar un cargo de servicio.
-  // El índice parcial permite que los cargos pendientes sigan sin paymentId.
-  uniqueIndex('uq_cargos_servicios_mp_payment_id')
+  // Un pago de Mercado Pago (ej. checkout mixto) puede acreditar múltiples
+  // cargos de servicio del mismo residente; la unicidad por paymentId se
+  // garantiza a nivel de intención en uq_mp_payment_intents_payment_id.
+  index('idx_cargos_servicios_mp_payment_id')
     .on(t.mercadoPagoPaymentId)
     .where(sql`${t.mercadoPagoPaymentId} IS NOT NULL`),
   index('idx_cargos_servicio_tenant_periodo').on(t.fraccionamientoId, t.mes, t.anio, t.estado),

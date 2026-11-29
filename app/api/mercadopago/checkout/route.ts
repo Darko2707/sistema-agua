@@ -8,7 +8,7 @@ import { createMercadoPagoClients, extractMercadoPagoError } from '@/lib/mercado
 import { decryptTokenSafe } from '@/lib/crypto';
 import { checkoutAccountLimiter } from '@/lib/ratelimit';
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit-guard';
-import { opaqueRateLimitKey } from '@/lib/request-security';
+import { isTrustedMutationOrigin, opaqueRateLimitKey } from '@/lib/request-security';
 import { residenteRepo } from '@/src/infrastructure/db/repositories';
 import { calcularDesglosePago, calcularMontoServicio } from '@/src/domain/pagos/calculator';
 import { PeriodoVO } from '@/src/domain/pagos/periodo.vo';
@@ -129,21 +129,13 @@ function mercadoPagoCheckoutMetadata(input: {
   };
 }
 
-const ALLOWED_ORIGINS = [
-  process.env.NEXT_PUBLIC_APP_URL,
-  process.env.BETTER_AUTH_URL,
-  // localhost allowed in dev only
-  ...(process.env.NODE_ENV === 'development' ? ['http://localhost:3000'] : []),
-].filter(Boolean).map(o => (o as string).replace(/\/$/, ''));
-
 export function OPTIONS() {
   // checkout is same-origin only; cross-origin preflight is not supported
   return new Response(null, { status: 405 });
 }
 
 export async function POST(request: Request) {
-  const origin = request.headers.get('origin');
-  if (origin && !ALLOWED_ORIGINS.includes(origin)) {
+  if (!isTrustedMutationOrigin(request)) {
     return Response.json({ error: 'Origen no permitido' }, { status: 403 });
   }
 

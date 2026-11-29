@@ -9,7 +9,7 @@ import { createMercadoPagoClients, extractMercadoPagoError } from '@/lib/mercado
 import { decryptTokenSafe } from '@/lib/crypto';
 import { checkoutAccountLimiter } from '@/lib/ratelimit';
 import { consumeRateLimit, rateLimitResponse } from '@/lib/rate-limit-guard';
-import { opaqueRateLimitKey } from '@/lib/request-security';
+import { isTrustedMutationOrigin, opaqueRateLimitKey } from '@/lib/request-security';
 import { residenteRepo } from '@/src/infrastructure/db/repositories';
 import { subscriptionService } from '@/src/infrastructure/db/services/subscription.service';
 import { calcularDesglosePago, calcularMontoServicio } from '@/src/domain/pagos/calculator';
@@ -64,8 +64,8 @@ async function nextUnpaidCargosForService({
   fraccionamientoServicioId: string;
   montoMensual: string | number;
   count: number;
-}): Promise<string[]> {
-  if (count <= 0) return [];
+}): Promise<{ resultIds: string[]; createdIds: string[] }> {
+  if (count <= 0) return { resultIds: [], createdIds: [] };
 
   const existing = await db.select({
     id: cargosServicios.id,
@@ -104,6 +104,7 @@ async function nextUnpaidCargosForService({
   }
 
   const resultIds: string[] = [];
+  const createdIds: string[] = [];
   for (const period of targetPeriods) {
     const pKey = periodKey(period);
     const existingId = pendingMap.get(pKey);
@@ -126,6 +127,7 @@ async function nextUnpaidCargosForService({
 
       if (created?.id) {
         resultIds.push(created.id);
+        createdIds.push(created.id);
       } else {
         const [found] = await db.select({ id: cargosServicios.id })
           .from(cargosServicios)
@@ -141,10 +143,32 @@ async function nextUnpaidCargosForService({
     }
   }
 
-  return resultIds;
+  return { resultIds, createdIds };
+}
+
+async function rollbackCreatedFutureCargos(
+  createdIds: string[],
+  perfilId: string,
+  fraccionamientoId: string,
+): Promise<void> {
+  if (createdIds.length === 0) return;
+  await db
+    .delete(cargosServicios)
+    .where(
+      and(
+        inArray(cargosServicios.id, createdIds),
+        eq(cargosServicios.perfilId, perfilId),
+        eq(cargosServicios.fraccionamientoId, fraccionamientoId),
+        eq(cargosServicios.estado, 'pendiente'),
+      ),
+    );
 }
 
 export async function POST(request: Request) {
+  if (!isTrustedMutationOrigin(request)) {
+    return Response.json({ error: 'Origen no permitido', code: 'SISCO-403' }, { status: 403 });
+  }
+
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session?.user) {
     return Response.json({ error: 'No autorizado', code: 'SISCO-403' }, { status: 401 });
@@ -214,6 +238,8 @@ export async function POST(request: Request) {
 
   const allCargoIdsSet = new Set<string>(parsed.data.cargoIds);
 
+  const createdFutureCargoIds: string[] = [];
+
   for (const item of parsed.data.servicios) {
     const [svc] = await db
       .select({
@@ -234,18 +260,21 @@ export async function POST(request: Request) {
       .limit(1);
 
     if (!svc) {
+      await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
       return Response.json({ error: 'Uno de los servicios seleccionados no esta disponible', code: 'SISCO-404' }, { status: 400 });
     }
 
-    const serviceCargoIds = await nextUnpaidCargosForService({
+    const { resultIds: serviceCargoIds, createdIds } = await nextUnpaidCargosForService({
       perfilId: perfil.id,
       fraccionamientoId: perfil.fraccionamientoId,
       fraccionamientoServicioId: svc.id,
       montoMensual: svc.montoMensual,
       count: item.meses,
     });
+    createdFutureCargoIds.push(...createdIds);
 
     if (serviceCargoIds.length !== item.meses) {
+      await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
       return Response.json({ error: 'No se pudieron programar todos los periodos del servicio', code: 'SISCO-409' }, { status: 409 });
     }
 
@@ -273,14 +302,17 @@ export async function POST(request: Request) {
           .where(and(mandatoryChargeWhere, inArray(cargosServicios.id, cargoIds)));
 
   if (selectedCharges.length !== cargoIds.length) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     return Response.json({ error: 'Uno o mas cargos ya no estan disponibles; actualiza la pagina', code: 'SISCO-202' }, { status: 409 });
   }
 
   const periods = await nextUnpaidPeriods(perfil.id, perfil.fraccionamientoId, parsed.data.mesesAgua);
   if (periods.length !== parsed.data.mesesAgua) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     return Response.json({ error: 'No hay suficientes periodos de agua disponibles', code: 'SISCO-202' }, { status: 409 });
   }
   if (periods.length > 0 && perfil.estadoAgua === 'pendiente_reconexion') {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     return Response.json({ error: 'La reconexion esta pendiente de ser realizada', code: 'SISCO-203' }, { status: 409 });
   }
 
@@ -296,6 +328,7 @@ export async function POST(request: Request) {
   const serviceTotal = selectedCharges.reduce((sum, charge) => sum + Number(charge.monto), 0);
   const totalBase = waterBase + serviceTotal;
   if (totalBase <= 0) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     return Response.json({ error: 'Selecciona al menos un concepto para pagar', code: 'SISCO-400' }, { status: 400 });
   }
   const total = Number(calcularDesglosePago(totalBase).total).toFixed(2);
@@ -306,16 +339,21 @@ export async function POST(request: Request) {
   const reference = `mix_${createHash('sha256').update(canonical).digest('hex').slice(0, 48)}`;
   const expiresAt = new Date(windowStart + WINDOW_MS * 2);
 
-  await persistMercadoPagoPaymentIntent({
-    externalReference: reference,
-    tipo: 'mixto',
-    perfilId: perfil.id,
-    cargosServicioIds: cargoIds,
-    periodos: waterPeriods,
-    total,
-    collectorId: config.collectorId,
-    expiresAt,
-  });
+  try {
+    await persistMercadoPagoPaymentIntent({
+      externalReference: reference,
+      tipo: 'mixto',
+      perfilId: perfil.id,
+      cargosServicioIds: cargoIds,
+      periodos: waterPeriods,
+      total,
+      collectorId: config.collectorId,
+      expiresAt,
+    });
+  } catch (err) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
+    throw err;
+  }
 
   const baseUrl = (process.env.NEXT_PUBLIC_APP_URL ?? new URL(request.url).origin).replace(/\/$/, '');
   const titleParts: string[] = [];
@@ -364,6 +402,7 @@ export async function POST(request: Request) {
       },
     });
   } catch (err: unknown) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     const errorDetails = extractMercadoPagoError(err);
     logger.error('mp.checkout_combinado.preference_error', undefined, {
       correlationId,
@@ -386,6 +425,7 @@ export async function POST(request: Request) {
 
   const url = preference.init_point ?? preference.sandbox_init_point;
   if (!url) {
+    await rollbackCreatedFutureCargos(createdFutureCargoIds, perfil.id, perfil.fraccionamientoId);
     logger.error('mp.checkout_combinado.no_url', undefined, {
       correlationId,
       perfilId: perfil.id,

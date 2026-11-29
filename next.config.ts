@@ -15,10 +15,11 @@ const csp = [
   "default-src 'self'",
   `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ''}${vercelLiveSources}`,
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' blob: data: https:",
+  // Imágenes permitidas: propio dominio, blob/data previews, Vercel Blob y activos de Mercado Pago
+  "img-src 'self' blob: data: https://*.public.blob.vercel-storage.com https://*.blob.vercel-storage.com https://*.mercadopago.com https://*.mercadolibre.com",
   "font-src 'self'",
-  // Sentry ingest (global: *.ingest.sentry.io; US regional: *.ingest.us.sentry.io) + MP APIs
-  `connect-src 'self' https://*.mercadopago.com https://*.ingest.sentry.io https://*.ingest.us.sentry.io${vercelLiveSources} wss://*.vercel.live`,
+  // APIs permitidas: propio dominio, Mercado Pago, Vercel Blob y Sentry ingest (global/US)
+  `connect-src 'self' https://*.mercadopago.com https://*.mercadolibre.com https://*.blob.vercel-storage.com https://*.ingest.sentry.io https://*.ingest.us.sentry.io${vercelLiveSources} wss://*.vercel.live`,
   "frame-src 'self' https://www.mercadopago.com.mx https://www.mercadopago.com https://www.mercadolibre.com",
   "frame-ancestors 'self'",
   "base-uri 'self'",

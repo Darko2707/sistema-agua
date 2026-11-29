@@ -137,6 +137,11 @@ export const auth = betterAuth({
       },
     },
   },
+  // Política de sesión (SEC-04):
+  // - Expiración absoluta de 7 días con renovación deslizante cada 24 horas (updateAge).
+  // - Sin cookieCache: cada llamada a getSession() valida contra PostgreSQL, permitiendo
+  //   que la invalidación de sesión única en `session.create.before` tenga efecto inmediato.
+  // - Auditoría automática de sesiones concurrentes desde IP distinta en ventana de 15 min.
   session: {
     expiresIn: 60 * 60 * 24 * 7,
     updateAge: 60 * 60 * 24,

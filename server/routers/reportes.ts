@@ -665,7 +665,7 @@ export const reportesRouter = router({
     .input(z.object({
       concepto: z.string().optional(),
       monto:    z.number().optional(),
-      fecha:    z.any().optional(),
+      fecha:    z.union([z.string(), z.date()]).optional(),
       mes:      z.number().optional(),
       anio:     z.number().optional(),
     }))
@@ -678,7 +678,7 @@ export const reportesRouter = router({
       id:       z.string().uuid(),
       concepto: z.string().optional(),
       monto:    z.number().optional(),
-      fecha:    z.any().optional(),
+      fecha:    z.union([z.string(), z.date()]).optional(),
     }))
     .mutation(async () => {
       throw new TRPCError({ code: 'BAD_REQUEST', message: 'Los ingresos adicionales han sido descontinuados en la tesorería' });

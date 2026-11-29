@@ -43,9 +43,10 @@ const UUID_PERFIL     = '44444444-4444-4444-8444-444444444444';
 function containsId(cond: unknown, id: string): boolean {
   if (!cond) return false;
   if (typeof cond === 'string') return cond.includes(id);
+  if (Array.isArray(cond)) return cond.some(c => containsId(c, id));
   if (typeof cond === 'object') {
     const obj = cond as { value?: unknown; queryChunks?: unknown[]; encoder?: unknown };
-    if (obj.value === id) return true;
+    if (obj.value === id || (Array.isArray(obj.value) && obj.value.includes(id))) return true;
     if (Array.isArray(obj.queryChunks)) {
       return obj.queryChunks.some(c => containsId(c, id));
     }
@@ -203,6 +204,11 @@ vi.mock('@/db', () => ({
         }),
       }),
     }),
+    delete: () => ({
+      where: async (cond: unknown) => {
+        inMemoryCargos = inMemoryCargos.filter(c => !containsId(cond, c.id));
+      },
+    }),
   },
 }));
 
@@ -261,6 +267,20 @@ describe('POST /api/mercadopago/checkout-combinado - Adelanto de todos los servi
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('rechaza una mutacion desde un origen no configurado antes de consultar la sesion', async () => {
+    const req = new Request('https://sistema-agua.vercel.app/api/mercadopago/checkout-combinado', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://atacante.example' },
+      body: JSON.stringify({ mesesAgua: 1 }),
+    });
+
+    const res = await POST(req);
+
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Origen no permitido', code: 'SISCO-403' });
+    expect(mockGetSession).not.toHaveBeenCalled();
   });
 
   it('permite adelantar meses de un servicio no-agua (ej. Vigilancia 3 meses) de forma autónoma', async () => {
@@ -496,5 +516,21 @@ describe('POST /api/mercadopago/checkout-combinado - Adelanto de todos los servi
     const data = await res.json();
     expect(data.code).toBe('SISCO-203');
     expect(data.error).toContain('reconexion esta pendiente');
+  });
+
+  it('revierte (elimina) los cargos futuros recién creados si falla la creación de preferencia en Mercado Pago', async () => {
+    mockPreferenceCreate.mockRejectedValueOnce(new Error('Mercado Pago timeout'));
+
+    const req = new Request('http://localhost:3000/api/mercadopago/checkout-combinado', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        servicios: [{ fraccionamientoServicioId: UUID_VIGILANCIA, meses: 2 }],
+      }),
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(504);
+    expect(inMemoryCargos).toHaveLength(0);
   });
 });

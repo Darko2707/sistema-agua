@@ -241,6 +241,18 @@ describe('SCRUM-29: Pruebas de Seguridad Integral del Sistema', () => {
 
   // ─── 11. Endpoint de Subida de Archivos (Upload) ───────────────────────────
   describe('11. Endpoint de Subida de Archivos (POST /api/upload)', () => {
+    it('rechaza solicitudes desde un origen no configurado con 403 antes de consultar sesión', async () => {
+      const req = new Request('https://sistema-agua.vercel.app/api/upload', {
+        method: 'POST',
+        headers: { Origin: 'https://atacante.example' },
+      });
+
+      const res = await uploadRoute(req);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: 'Origen no permitido', code: 'SISCO-403' });
+      expect(mocks.getSession).not.toHaveBeenCalled();
+    });
+
     it('rechaza solicitudes sin autenticación con 401 Unauthorized', async () => {
       mocks.getSession.mockResolvedValueOnce(null);
 

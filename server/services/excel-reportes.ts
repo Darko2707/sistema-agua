@@ -37,8 +37,8 @@ function agregarLogo(wb: ExcelJS.Workbook, ws: ExcelJS.Worksheet, totalDataCols:
     const cell = ws.getCell(r, totalDataCols + 1);
     cell.fill = whiteFill;
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const imageId = wb.addImage({ buffer: logoBuffer as any, extension: 'png' });
+  type ExcelImageBuffer = Parameters<ExcelJS.Workbook['addImage']>[0]['buffer'];
+  const imageId = wb.addImage({ buffer: logoBuffer as unknown as ExcelImageBuffer, extension: 'png' });
   ws.addImage(imageId, {
     tl: { col: totalDataCols, row: 0 },     // columna justo después de los datos
     ext: { width: 56, height: 56 },

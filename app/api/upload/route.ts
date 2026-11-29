@@ -8,6 +8,7 @@ import { auth } from '@/lib/auth';
 import { buildComprobanteViewUrl, inlineComprobanteHeaders } from '@/lib/comprobante-file';
 import { logger } from '@/lib/logger';
 import { canReadPrivateUpload } from '@/lib/private-upload-access';
+import { isTrustedMutationOrigin } from '@/lib/request-security';
 import { validateFileSignature } from '@/lib/file-validation';
 import { residenteRepo } from '@/src/infrastructure/db/repositories';
 
@@ -41,6 +42,10 @@ const PLACEHOLDER_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="400" hei
 </svg>`;
 
 export async function POST(req: Request) {
+  if (!isTrustedMutationOrigin(req)) {
+    return Response.json({ error: 'Origen no permitido', code: 'SISCO-403' }, { status: 403 });
+  }
+
   // 1. Verificación de autenticación
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session?.user) {

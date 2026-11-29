@@ -43,3 +43,38 @@ export function opaqueRateLimitKey(kind: 'ip' | 'account', value: string): strin
     : createHash('sha256').update(input).digest('hex');
   return `${kind}:${digest}`;
 }
+
+/**
+ * Browser mutations that use the session cookie must come from one of the
+ * application's configured origins. A missing Origin is allowed for native
+ * clients and server-to-server calls; browser cookies retain SameSite
+ * protection in that case.
+ */
+export function isTrustedMutationOrigin(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  if (!origin) return true;
+
+  let normalizedOrigin: string;
+  try {
+    normalizedOrigin = new URL(origin).origin;
+  } catch {
+    return false;
+  }
+
+  const configuredOrigins = [
+    process.env.NEXT_PUBLIC_APP_URL,
+    process.env.BETTER_AUTH_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
+  ];
+  if (process.env.NODE_ENV === 'development' || process.env.E2E_PLAYWRIGHT === '1') {
+    configuredOrigins.push('http://localhost:3000', 'http://localhost:3100');
+  }
+
+  return configuredOrigins.some((value) => {
+    try {
+      return value ? new URL(value).origin === normalizedOrigin : false;
+    } catch {
+      return false;
+    }
+  });
+}
