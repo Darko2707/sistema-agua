@@ -456,6 +456,13 @@
       "when": 1793145600000,
       "tag": "0064_cargos_servicios_mp_payment_id_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1793232000000,
+      "tag": "0065_better_auth_account_columns",
+      "breakpoints": true
     }
   ]
 }

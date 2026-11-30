@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { user, session, pagos, cargosServicios, ordenesTrabajo, perfilesResidente, mercadoPagoPaymentIntents, fraccionamientos, servicios, asignacionesFraccionamiento, notasOperativas, categoriaGastoEnum } from '@/db/schema';
+import { user, session, account, pagos, cargosServicios, ordenesTrabajo, perfilesResidente, mercadoPagoPaymentIntents, fraccionamientos, servicios, asignacionesFraccionamiento, notasOperativas, categoriaGastoEnum } from '@/db/schema';
 import { getTableColumns } from 'drizzle-orm';
 import { z } from 'zod';
 
@@ -71,6 +71,11 @@ describe('SCRUM-43: Integridad de Esquema, Restricciones y Migraciones', () => {
     expect(sessionCols.token.notNull).toBe(true);
     expect(sessionCols.userId.notNull).toBe(true);
     expect(sessionCols.expiresAt.notNull).toBe(true);
+
+    const accountCols = getTableColumns(account);
+    expect(accountCols.accessTokenExpiresAt).toBeDefined();
+    expect(accountCols.refreshTokenExpiresAt).toBeDefined();
+    expect(accountCols.scope).toBeDefined();
   });
 
   // ─── 6. Integridad de esquema de intenciones de pago Mercado Pago ──────────
