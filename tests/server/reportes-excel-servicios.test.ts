@@ -189,91 +189,88 @@ describe('Reportes de Tesorería — Exportación Excel de Todos los Servicios',
 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as ExcelJS.Buffer);
-    const wsPagos = wb.getWorksheet('Pagos');
-    expect(wsPagos).toBeDefined();
+    const sheetNames = wb.worksheets.map((s) => s.name);
+    expect(sheetNames).toEqual(['Resumen', 'Cobranza', 'Movimientos']);
 
-    // Find the data row for Juan Pérez
+    const wsMov = wb.getWorksheet('Movimientos')!;
     let dataRow: ExcelJS.Row | null = null;
-    wsPagos!.eachRow((row) => {
-      if (String(row.getCell(2).value).includes('FOL-AGUA-001')) {
+    wsMov.eachRow((row) => {
+      if (String(row.getCell(6).value).includes('FOL-AGUA-001')) {
         dataRow = row;
       }
     });
 
     expect(dataRow).not.toBeNull();
-    expect(dataRow!.getCell(2).value).toBe('FOL-AGUA-001');
-    expect(dataRow!.getCell(3).value).toBe('Juan Pérez');
-    expect(dataRow!.getCell(4).value).toBe('Edif. 1');
-    expect(dataRow!.getCell(5).value).toBe('Depto. 101');
-    expect(dataRow!.getCell(6).value).toBe('Fraccionamiento Las Palmas');
-    // Columna 7 es el monto del servicio 'Mantenimiento de bomba'
+    expect(dataRow!.getCell(2).value).toBe('Pago');
+    expect(dataRow!.getCell(3).value).toBe('1-101 · Juan Pérez');
+    expect(dataRow!.getCell(4).value).toContain('Mantenimiento de bomba');
+    expect(dataRow!.getCell(5).value).toBe('Efectivo');
+    expect(dataRow!.getCell(6).value).toBe('FOL-AGUA-001');
     expect(dataRow!.getCell(7).value).toBe(250);
-    expect(dataRow!.getCell(8).value).toContain('Oct 2026');
-    expect(dataRow!.getCell(9).value).toBe('Efectivo');
-    expect(dataRow!.getCell(10).value).toBe('Pagado completo');
-    expect(dataRow!.getCell(11).value).toBe(250);
   });
 
   // ─── 2. Los pagos de los demás servicios implementados también aparecen ────
-  it('2. Los pagos de los demás servicios implementados (chapeo, basura, vigilancia) también aparecen como columnas dinámicas consolidadas', async () => {
+  it('2. Los pagos multi-servicio del mismo movimiento se consolidan en 1 fila en Movimientos y en matriz en Cobranza', async () => {
+    const mismaFecha = new Date('2026-10-05T10:00:00Z');
+    const pagosMismaTransaccion: PagoReporteItem[] = [
+      { ...samplePagosReporte[0], fecha: mismaFecha, metodo: 'efectivo' },
+      { ...samplePagosReporte[1], fecha: mismaFecha, metodo: 'efectivo', referenciaExterna: null },
+    ];
     const buffer = await generarReporteFinancieroExcel({
       fraccionamiento: dummyFraccionamiento.nombre,
       mes: 10,
       anio: 2026,
       generadoEn: new Date('2026-10-24'),
-      totalRecaudado: 500,
-      totalPagos: 500,
-      totalResidentes: 10,
-      totalPagaron: 3,
-      totalMorosos: 7,
-      porcentajeCobranza: 30,
-      saldo: 500,
+      totalRecaudado: 330,
+      totalPagos: 330,
+      totalEsperadoCargos: 1740,
+      saldoPendiente: 1410,
+      totalResidentes: 6,
+      totalPagaron: 1,
+      totalMorosos: 5,
+      porcentajeCobranza: 19,
+      saldo: 330,
       totalGastos: 0,
       porEdificio: [],
       gastos: [],
-      pagos: samplePagosReporte,
+      pagos: pagosMismaTransaccion,
       totalesPorServicio: sampleTotalesPorServicio,
+      estadoServicios: [
+        { residenteNombre: 'Juan Pérez', edificio: '1', departamento: '101', fraccionamiento: 'Las Palmas', servicio: 'Mantenimiento de bomba', estado: 'pagado', metodo: 'efectivo', monto: 250, mes: 10, anio: 2026 },
+        { residenteNombre: 'Juan Pérez', edificio: '1', departamento: '101', fraccionamiento: 'Las Palmas', servicio: 'Chapeo', estado: 'pagado', metodo: 'efectivo', monto: 80, mes: 10, anio: 2026 },
+        { residenteNombre: 'Ana López', edificio: '1', departamento: '102', fraccionamiento: 'Las Palmas', servicio: 'Mantenimiento de bomba', estado: 'pendiente', metodo: null, monto: 250, mes: 10, anio: 2026 },
+      ],
     });
 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as ExcelJS.Buffer);
-    const wsPagos = wb.getWorksheet('Pagos')!;
 
-    // Verificar encabezados con servicios dinámicos
-    let headerRow: ExcelJS.Row | null = null;
-    wsPagos.eachRow((row) => {
-      if (row.getCell(1).value === 'Fecha') {
-        headerRow = row;
+    // Movimientos: Juan Pérez tiene 1 sola fila consolidada por $330
+    const wsMov = wb.getWorksheet('Movimientos')!;
+    let juanMovRows = 0;
+    let juanImporte = 0;
+    wsMov.eachRow((row) => {
+      if (String(row.getCell(3).value).includes('Juan Pérez')) {
+        juanMovRows++;
+        juanImporte = Number(row.getCell(7).value);
       }
+    });
+    expect(juanMovRows).toBe(1);
+    expect(juanImporte).toBe(330);
+
+    // Cobranza: 1 fila por cuenta con ✓ o monto pendiente
+    const wsCob = wb.getWorksheet('Cobranza')!;
+    let headerRow: ExcelJS.Row | null = null;
+    wsCob.eachRow((row) => {
+      if (row.getCell(1).value === 'Cuenta') headerRow = row;
     });
     expect(headerRow).not.toBeNull();
     const headers: string[] = [];
     headerRow!.eachCell((c) => headers.push(String(c.value)));
     expect(headers).toContain('Mantenimiento de bomba');
-    expect(headers).toContain('Basura');
     expect(headers).toContain('Chapeo');
-    expect(headers).toContain('Vigilancia');
-
-    // Juan Pérez tiene exactamente una sola fila consolidada con ambos pagos (Bomba $250 y Chapeo $80)
-    let juanRow: ExcelJS.Row | null = null;
-    let juanRowCount = 0;
-    wsPagos.eachRow((row) => {
-      if (row.getCell(3).value === 'Juan Pérez') {
-        juanRow = row;
-        juanRowCount++;
-      }
-    });
-
-    expect(juanRowCount).toBe(1);
-    expect(juanRow).not.toBeNull();
-    expect(String(juanRow!.getCell(2).value)).toContain('FOL-AGUA-001');
-    expect(String(juanRow!.getCell(2).value)).toContain('FOL-CHAPEO-001');
-
-    // Columnas: 7=Bomba, 8=Basura, 9=Chapeo, 10=Vigilancia, 11=Concepto, 12=Método, 13=Estado, 14=Importe
-    expect(juanRow!.getCell(7).value).toBe(250);
-    expect(juanRow!.getCell(9).value).toBe(80);
-    expect(juanRow!.getCell(13).value).toBe('Pago parcial (2/4 servicios)');
-    expect(juanRow!.getCell(14).value).toBe(330);
+    expect(headers).toContain('Total');
+    expect(headers).toContain('Adeudo');
   });
 
   // ─── 3. Los filtros de fecha funcionan ─────────────────────────────────────
@@ -393,20 +390,19 @@ describe('Reportes de Tesorería — Exportación Excel de Todos los Servicios',
 
     // Check Resumen sheet
     const wsResumen = wb.getWorksheet('Resumen')!;
-    let valorPagosRegistrados = 0;
+    let valorCobrado = 0;
     wsResumen.eachRow((r) => {
-      if (String(r.getCell(1).value).includes('Pagos registrados')) {
-        valorPagosRegistrados = Number(r.getCell(2).value);
+      if (r.getCell(1).value === 'Cobrado') {
+        valorCobrado = Number(r.getCell(2).value);
       }
     });
-    expect(valorPagosRegistrados).toBe(totalEsperado);
+    expect(valorCobrado).toBe(totalEsperado);
 
-    // Check Pagos sheet total row
-    const wsPagos = wb.getWorksheet('Pagos')!;
-    const totalRow = wsPagos.getRow(wsPagos.rowCount);
-    expect(String(totalRow.getCell(1).value)).toContain('TOTAL PAGOS');
-    // Última columna es Importe (col 14 con 4 servicios dinámicos)
-    expect(Number(totalRow.getCell(14).value)).toBe(totalEsperado);
+    // Check Movimientos sheet total row
+    const wsMov = wb.getWorksheet('Movimientos')!;
+    const totalRow = wsMov.getRow(wsMov.rowCount);
+    expect(totalRow.getCell(1).value).toBe('TOTAL');
+    expect(Number(totalRow.getCell(7).value)).toBe(totalEsperado);
   });
 
   // ─── 7. Los usuarios sin permisos no pueden exportar información financiera ─
@@ -457,12 +453,12 @@ describe('Reportes de Tesorería — Exportación Excel de Todos los Servicios',
 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as ExcelJS.Buffer);
-    const wsPagos = wb.getWorksheet('Pagos')!;
+    const wsMov = wb.getWorksheet('Movimientos')!;
 
     // Exactly 1 data row
     let dataRows = 0;
-    wsPagos.eachRow((r) => {
-      const folio = String(r.getCell(2).value ?? '');
+    wsMov.eachRow((r) => {
+      const folio = String(r.getCell(6).value ?? '');
       if (folio.startsWith('FOL-')) {
         dataRows++;
       }
@@ -470,118 +466,98 @@ describe('Reportes de Tesorería — Exportación Excel de Todos los Servicios',
     expect(dataRows).toBe(1);
   });
 
-  // ─── 9. El archivo generado se puede leer y sus columnas son correctas ─────
-  it('9. El archivo generado tiene todas las hojas requeridas y columnas oficiales con ausencia de ingresos extras e inclusión de insumos', async () => {
+  // ─── 9. El archivo generado tiene exactamente 3 hojas (o 4 con >1 mes) y desglose correcto ─
+  it('9. El archivo generado tiene 3 hojas base (4 con Por Mes si hay >1 mes) y desglose exacto de Esperado/Cobrado/Pendiente', async () => {
+    const estado4Soles = [
+      // 1 cuenta pagada, 5 pendientes por cada uno de los 5 servicios
+      ...['Donativo', 'Vigilancia', 'Basura', 'Chapeo', 'Mantenimiento de bomba'].flatMap((srv) => {
+        const monto = srv === 'Donativo' || srv === 'Vigilancia' ? 100 : srv === 'Mantenimiento de bomba' ? 50 : 20;
+        return Array.from({ length: 6 }, (_, idx) => ({
+          residenteNombre: `Residente ${idx + 1}`,
+          edificio: '1',
+          departamento: String(101 + idx),
+          fraccionamiento: 'Fracc. 4 Soles',
+          servicio: srv,
+          estado: idx === 0 ? 'pagado' : 'pendiente',
+          metodo: idx === 0 ? 'transferencia' : null,
+          monto,
+          mes: 11,
+          anio: 2026,
+        }));
+      }),
+    ];
+
     const buffer = await generarReporteFinancieroRangoExcel({
-      fraccionamiento: dummyFraccionamiento.nombre,
-      mesDesde: 9,
+      fraccionamiento: 'Fracc. 4 Soles',
+      mesDesde: 10,
       anioDesde: 2026,
-      mesHasta: 10,
+      mesHasta: 11,
       anioHasta: 2026,
-      generadoEn: new Date('2026-10-24'),
-      totalRecaudado: 500,
-      totalPagos: 500,
+      generadoEn: new Date('2026-11-30'),
+      totalRecaudado: 290,
+      totalPagos: 290,
+      totalEsperadoCargos: 1740,
+      saldoPendiente: 1450,
       totalIngresosAdicionales: 0,
       totalGastos: 150,
-      saldo: 350,
-      totalResidentes: 10,
-      porEdificio: [],
+      saldo: 140,
+      totalResidentes: 6,
+      porEdificio: [{ edificio: '1', totalPagado: 290, cantidadPagos: 1, residentesActivos: 1, residentesMorosos: 5 }],
       gastos: [
         {
-          mes: 10,
+          mes: 11,
           anio: 2026,
-          concepto: 'Cloro e insumos de alberca',
+          concepto: 'Cloro e insumos',
           categoria: 'insumos',
-          fecha: new Date('2026-10-15'),
+          fecha: new Date('2026-11-15'),
           monto: 150,
         },
       ],
       ingresos: [],
       porMes: [
-        {
-          mes: 10,
-          anio: 2026,
-          totalPagos: 500,
-          totalIngresosAdicionales: 0,
-          totalRecaudado: 500,
-          totalGastos: 150,
-          saldo: 350,
-          cantidadPagos: 3,
-        },
+        { mes: 10, anio: 2026, totalPagos: 0, totalIngresosAdicionales: 0, totalRecaudado: 0, totalGastos: 0, saldo: 0, cantidadPagos: 0, totalEsperadoCargos: 0, saldoPendiente: 0 },
+        { mes: 11, anio: 2026, totalPagos: 290, totalIngresosAdicionales: 0, totalRecaudado: 290, totalGastos: 150, saldo: 140, cantidadPagos: 1, totalEsperadoCargos: 1740, saldoPendiente: 1450 },
       ],
       pagos: samplePagosReporte,
-      totalesPorServicio: sampleTotalesPorServicio,
+      estadoServicios: estado4Soles,
     });
 
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as ExcelJS.Buffer);
 
     const sheetNames = wb.worksheets.map((s) => s.name);
-    expect(sheetNames).toContain('Resumen');
-    expect(sheetNames).toContain('Por Mes');
-    expect(sheetNames).toContain('Pagos');
-    expect(sheetNames).toContain('Por Edificio');
-    expect(sheetNames).toContain('Gastos');
+    expect(sheetNames).toEqual(['Resumen', 'Cobranza', 'Movimientos', 'Por Mes']);
 
-    // Hoja 1: Resumen no tiene "Ingresos adicionales" y contiene "Insumos"
+    // Verificar desglose por servicio en Resumen: Donativo=500 pendiente, Vigilancia=500, Basura=100, Chapeo=100, Bomba=250 (Total=1450)
     const wsResumen = wb.getWorksheet('Resumen')!;
-    const resumenLabels: string[] = [];
+    const serviciosPendientes = new Map<string, number>();
+    let enTablaServicios = false;
     wsResumen.eachRow((r) => {
-      resumenLabels.push(String(r.getCell(1).value));
-    });
-    expect(resumenLabels.some((l) => l.includes('Ingresos adicionales'))).toBe(false);
-    expect(resumenLabels.some((l) => l.includes('Insumos'))).toBe(true);
-
-    // Hoja 2: Por Mes no contiene columna "Ingresos extras"
-    const wsMes = wb.getWorksheet('Por Mes')!;
-    let mesHeaderRow: ExcelJS.Row | null = null;
-    wsMes.eachRow((r) => {
-      if (r.getCell(1).value === 'Período') mesHeaderRow = r;
-    });
-    expect(mesHeaderRow).not.toBeNull();
-    const mesHeaders: string[] = [];
-    mesHeaderRow!.eachCell((c) => mesHeaders.push(String(c.value)));
-    expect(mesHeaders).not.toContain('Ingresos extras');
-    expect(mesHeaders).toEqual([
-      'Período',
-      'Cargos esperados',
-      'Pagos confirmados',
-      '# Cobros',
-      'Total ingresos',
-      'Saldo pendiente',
-      'Gastos',
-      'Saldo de caja',
-    ]);
-
-    // Hoja 3: Pagos tiene el orden estricto de columnas (HU-S4-12)
-    const wsPagos = wb.getWorksheet('Pagos')!;
-    let headerRow: ExcelJS.Row | null = null;
-    wsPagos.eachRow((row) => {
-      if (row.getCell(1).value === 'Fecha') {
-        headerRow = row;
+      const col1 = String(r.getCell(1).value ?? '');
+      if (col1 === 'Servicio') { enTablaServicios = true; return; }
+      if (!enTablaServicios) return;
+      if (['Donativo', 'Vigilancia', 'Basura', 'Chapeo', 'Mantenimiento de bomba', 'Total'].includes(col1) && typeof r.getCell(4).value === 'number') {
+        serviciosPendientes.set(col1, Number(r.getCell(4).value));
       }
+      if (col1 === 'Total') enTablaServicios = false;
     });
+    expect(serviciosPendientes.get('Donativo')).toBe(500);
+    expect(serviciosPendientes.get('Vigilancia')).toBe(500);
+    expect(serviciosPendientes.get('Basura')).toBe(100);
+    expect(serviciosPendientes.get('Chapeo')).toBe(100);
+    expect(serviciosPendientes.get('Mantenimiento de bomba')).toBe(250);
+    expect(serviciosPendientes.get('Total')).toBe(1450);
 
-    expect(headerRow).not.toBeNull();
-    const headerCells: string[] = [];
-    headerRow!.eachCell((c) => headerCells.push(String(c.value)));
-
-    expect(headerCells).toEqual([
-      'Fecha',
-      'Folio / Identificador',
-      'Residente / Cuenta',
-      'Edificio',
-      'Depto.',
-      'Fraccionamiento',
-      'Mantenimiento de bomba',
-      'Basura',
-      'Chapeo',
-      'Vigilancia',
-      'Concepto',
-      'Método de pago',
-      'Estado',
-      'Importe',
-    ]);
+    // Verificar columnas oficiales de Movimientos
+    const wsMov = wb.getWorksheet('Movimientos')!;
+    let movHeaderRow: ExcelJS.Row | null = null;
+    wsMov.eachRow((row) => {
+      if (row.getCell(1).value === 'Fecha') movHeaderRow = row;
+    });
+    expect(movHeaderRow).not.toBeNull();
+    const movHeaders: string[] = [];
+    movHeaderRow!.eachCell((c) => movHeaders.push(String(c.value)));
+    expect(movHeaders).toEqual(['Fecha', 'Tipo', 'Cuenta', 'Concepto', 'Método', 'Folio', 'Importe']);
   });
 
   // ─── 10. Prevención de inyección de fórmulas ───────────────────────────────

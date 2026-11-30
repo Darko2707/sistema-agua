@@ -1,7 +1,7 @@
 import type ExcelJS from 'exceljs';
 import fs from 'node:fs';
 import path from 'node:path';
-import { MESES_CORTO as MESES_ES, MESES_FULL } from '@/lib/meses';
+import { MESES_CORTO as MESES_ES } from '@/lib/meses';
 
 const COLOR_HEADER  = '1E4A6E';
 const COLOR_PAGADO  = 'D1FAE5';
@@ -122,377 +122,6 @@ export interface TotalPorServicio {
   total: number;
   cantidad: number;
 }
-
-interface GrupoPagoConsolidado {
-  key: string;
-  residenteNombre: string;
-  edificio: string;
-  departamento: string;
-  fraccionamiento: string;
-  mes: number;
-  anio: number;
-  fecha: Date;
-  fechaTexto?: string;
-  folios: string[];
-  conceptos: string[];
-  metodos: string[];
-  montosPorServicio: Map<string, number>;
-  totalImporte: number;
-}
-
-function resolverServiciosActivos(
-  pagos: PagoReporteItem[],
-  serviciosConfigurados?: string[],
-  totalesPorServicio?: TotalPorServicio[],
-): string[] {
-  const servicios = new Set<string>();
-  // 1. Siempre primero 'Mantenimiento de bomba'
-  servicios.add('Mantenimiento de bomba');
-
-  if (serviciosConfigurados && serviciosConfigurados.length > 0) {
-    for (const s of serviciosConfigurados) {
-      const nombre = (s === 'Agua' || s.toLowerCase().includes('bomba')) ? 'Mantenimiento de bomba' : s.trim();
-      if (nombre) servicios.add(nombre);
-    }
-  }
-
-  if (totalesPorServicio) {
-    for (const t of totalesPorServicio) {
-      const nombre = (t.servicio === 'Agua' || t.servicio.toLowerCase().includes('bomba')) ? 'Mantenimiento de bomba' : t.servicio.trim();
-      if (nombre) servicios.add(nombre);
-    }
-  }
-
-  for (const p of pagos) {
-    const nombre = (p.servicio === 'Agua' || p.servicio.toLowerCase().includes('bomba')) ? 'Mantenimiento de bomba' : p.servicio.trim();
-    if (nombre) servicios.add(nombre);
-  }
-
-  const lista = Array.from(servicios);
-  lista.sort((a, b) => {
-    if (a === 'Mantenimiento de bomba') return -1;
-    if (b === 'Mantenimiento de bomba') return 1;
-    return a.localeCompare(b, 'es');
-  });
-  return lista;
-}
-
-/**
- * Agrega la hoja consolidada de "Pagos" con una sola fila por residente y período,
- * mostrando columnas dinámicas por servicio activo y evaluación completa del estado.
- */
-function agregarHojaPagos(
-  wb: ExcelJS.Workbook,
-  titulo: string,
-  subtitulo: string,
-  pagos: PagoReporteItem[] = [],
-  serviciosConfigurados?: string[],
-  totalesPorServicio?: TotalPorServicio[],
-) {
-  const wsP = wb.addWorksheet('Pagos');
-  const serviciosActivos = resolverServiciosActivos(pagos, serviciosConfigurados, totalesPorServicio);
-  const totalCols = 10 + serviciosActivos.length;
-  agregarLogo(wb, wsP, totalCols);
-
-  wsP.mergeCells(1, 1, 1, totalCols);
-  const t = wsP.getCell('A1');
-  t.value = titulo;
-  t.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  t.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsP.getRow(1).height = 36;
-
-  wsP.mergeCells(2, 1, 2, totalCols);
-  const sub = wsP.getCell('A2');
-  sub.value = subtitulo;
-  sub.font  = { size: 10, color: { argb: 'FF6B7280' } };
-  sub.alignment = { horizontal: 'center' };
-  wsP.getRow(2).height = 20;
-
-  wsP.addRow([]);
-
-  // Encabezados en orden estricto (HU-S4-12):
-  // 1. Fecha, 2. Folio / Identificador, 3. Residente / Cuenta, 4. Edificio, 5. Depto., 6. Fraccionamiento,
-  // 7..6+K. Columnas dinámicas de los servicios activos,
-  // 7+K. Concepto, 8+K. Método de pago, 9+K. Estado, 10+K. Importe
-  const headers = [
-    'Fecha',
-    'Folio / Identificador',
-    'Residente / Cuenta',
-    'Edificio',
-    'Depto.',
-    'Fraccionamiento',
-    ...serviciosActivos,
-    'Concepto',
-    'Método de pago',
-    'Estado',
-    'Importe',
-  ];
-
-  const phRow = wsP.addRow(headers);
-  phRow.height = 22;
-  phRow.eachCell((cell) => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-    cell.border    = border();
-  });
-
-  if (pagos.length === 0) {
-    const emptyRow = wsP.addRow(['Sin pagos registrados para este período', ...Array(totalCols - 1).fill('')]);
-    wsP.mergeCells(emptyRow.number, 1, emptyRow.number, totalCols);
-    emptyRow.getCell(1).alignment = { horizontal: 'center' };
-    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    // Agrupar en una sola fila por cuenta (residente/edificio/depto) y periodo (mes/año)
-    const gruposMap = new Map<string, GrupoPagoConsolidado>();
-
-    for (const p of pagos) {
-      const servNombre = (p.servicio === 'Agua' || p.servicio.toLowerCase().includes('bomba'))
-        ? 'Mantenimiento de bomba'
-        : p.servicio.trim();
-      const key = `${p.residenteNombre.trim()}|${(p.edificio ?? '').trim()}|${(p.departamento ?? '').trim()}|${p.mes}|${p.anio}`;
-
-      let grupo = gruposMap.get(key);
-      if (!grupo) {
-        grupo = {
-          key,
-          residenteNombre: p.residenteNombre,
-          edificio: p.edificio,
-          departamento: p.departamento,
-          fraccionamiento: p.fraccionamiento,
-          mes: p.mes,
-          anio: p.anio,
-          fecha: p.fecha ?? new Date(),
-          fechaTexto: p.fechaTexto,
-          folios: [],
-          conceptos: [],
-          metodos: [],
-          montosPorServicio: new Map<string, number>(),
-          totalImporte: 0,
-        };
-        gruposMap.set(key, grupo);
-      }
-
-      const folioVal = p.folio ?? p.id;
-      if (folioVal && !grupo.folios.includes(folioVal)) {
-        grupo.folios.push(folioVal);
-      }
-      if (p.concepto && !grupo.conceptos.includes(p.concepto)) {
-        grupo.conceptos.push(p.concepto);
-      }
-      const metodoFormateado = formatMetodo(p.metodo);
-      if (metodoFormateado && !grupo.metodos.includes(metodoFormateado)) {
-        grupo.metodos.push(metodoFormateado);
-      }
-      if (p.fecha && (!grupo.fecha || new Date(p.fecha).getTime() > new Date(grupo.fecha).getTime())) {
-        grupo.fecha = p.fecha;
-        grupo.fechaTexto = p.fechaTexto;
-      }
-
-      const montoActual = grupo.montosPorServicio.get(servNombre) ?? 0;
-      grupo.montosPorServicio.set(servNombre, montoActual + Number(p.monto));
-      grupo.totalImporte += Number(p.monto);
-    }
-
-    const grupos = Array.from(gruposMap.values()).sort((a, b) => {
-      return a.anio - b.anio || a.mes - b.mes
-        || a.edificio.localeCompare(b.edificio, 'es', { numeric: true })
-        || a.departamento.localeCompare(b.departamento, 'es', { numeric: true })
-        || a.residenteNombre.localeCompare(b.residenteNombre, 'es');
-    });
-
-    const k = serviciosActivos.length;
-    const colConcepto = 7 + k;
-    const colEstado = 9 + k;
-    const colImporte = 10 + k;
-
-    grupos.forEach((g, i) => {
-      const fechaStr = g.fechaTexto ?? (g.fecha ? new Date(g.fecha).toLocaleDateString('es-MX', { year: 'numeric', month: '2-digit', day: '2-digit' }) : '');
-
-      const serviciosCubiertos = serviciosActivos.filter(s => (g.montosPorServicio.get(s) ?? 0) > 0).length;
-      const totalObligatorios = serviciosActivos.length;
-      let estadoTexto: string;
-      if (serviciosCubiertos >= totalObligatorios) {
-        estadoTexto = 'Pagado completo';
-      } else if (serviciosCubiertos > 0) {
-        estadoTexto = `Pago parcial (${serviciosCubiertos}/${totalObligatorios} servicios)`;
-      } else {
-        estadoTexto = 'Pendiente';
-      }
-
-      const conceptoTexto = g.conceptos.length > 0
-        ? g.conceptos.join('; ')
-        : `${serviciosActivos.filter(s => (g.montosPorServicio.get(s) ?? 0) > 0).join(', ')} — ${MESES_FULL[g.mes - 1] ?? `Mes ${g.mes}`} ${g.anio}`;
-
-      const rowValues = [
-        fechaStr,
-        escapeExcelFormula(g.folios.join(', ') || '-'),
-        escapeExcelFormula(g.residenteNombre),
-        escapeExcelFormula(g.edificio ? (g.edificio.toLowerCase().startsWith('edif') || g.edificio.toLowerCase().startsWith('casa') ? g.edificio : `Edif. ${g.edificio}`) : '-'),
-        escapeExcelFormula(g.departamento ? (g.departamento.toLowerCase().startsWith('depto') || g.departamento.toLowerCase().startsWith('casa') ? g.departamento : `Depto. ${g.departamento}`) : '-'),
-        escapeExcelFormula(g.fraccionamiento),
-        ...serviciosActivos.map(s => {
-          const val = g.montosPorServicio.get(s);
-          return val !== undefined && val > 0 ? Number(val) : 0;
-        }),
-        escapeExcelFormula(conceptoTexto),
-        escapeExcelFormula(g.metodos.join(', ') || 'Efectivo'),
-        escapeExcelFormula(estadoTexto),
-        Number(g.totalImporte),
-      ];
-
-      const row = wsP.addRow(rowValues);
-      row.height = 18;
-      const isAlt = i % 2 === 1;
-
-      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border    = border();
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.font      = { size: 10 };
-
-        if ([2, 3, 6, colConcepto].includes(colNum)) {
-          cell.alignment = { horizontal: 'left', vertical: 'middle' };
-        }
-
-        // Columnas de servicios dinámicos
-        if (colNum >= 7 && colNum <= 6 + k) {
-          cell.numFmt = '"$"#,##0.00';
-          cell.alignment = { horizontal: 'right', vertical: 'middle' };
-          const numVal = Number(cell.value);
-          if (numVal > 0) {
-            cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
-          } else {
-            cell.font = { color: { argb: 'FF9CA3AF' }, size: 9 };
-          }
-        }
-
-        // Columna de Estado
-        if (colNum === colEstado) {
-          if (estadoTexto === 'Pagado completo') {
-            cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 9 };
-            cell.fill = headerFill('D1FAE5');
-          } else if (estadoTexto.startsWith('Pago parcial')) {
-            cell.font = { bold: true, color: { argb: 'FF92400E' }, size: 9 };
-            cell.fill = headerFill('FEF3C7');
-          } else {
-            cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 9 };
-            cell.fill = headerFill('FEE2E2');
-          }
-        }
-
-        // Columna de Importe total
-        if (colNum === colImporte) {
-          cell.numFmt    = '"$"#,##0.00';
-          cell.font      = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
-          cell.alignment = { horizontal: 'right', vertical: 'middle' };
-        }
-      });
-    });
-
-    const totalImporteGeneral = grupos.reduce((s, g) => s + g.totalImporte, 0);
-    const totalRowValues = [
-      `TOTAL PAGOS (${grupos.length} ${grupos.length === 1 ? 'cuenta' : 'cuentas'})`,
-      '', '', '', '', '',
-      ...serviciosActivos.map(s => {
-        return grupos.reduce((sum, g) => sum + (g.montosPorServicio.get(s) ?? 0), 0);
-      }),
-      '', '', '',
-      totalImporteGeneral,
-    ];
-
-    const pTotalRow = wsP.addRow(totalRowValues);
-    pTotalRow.height = 20;
-    pTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill('D1FAE5');
-      cell.font      = { bold: true, size: 10, color: { argb: 'FF065F46' } };
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      if (colNum === 1) cell.alignment = { horizontal: 'left', vertical: 'middle' };
-      if ((colNum >= 7 && colNum <= 6 + k) || colNum === colImporte) {
-        cell.numFmt = '"$"#,##0.00';
-        cell.alignment = { horizontal: 'right', vertical: 'middle' };
-      }
-    });
-  }
-
-  wsP.getColumn(1).width = 14; // Fecha
-  wsP.getColumn(2).width = 22; // Folio
-  wsP.getColumn(3).width = 26; // Residente
-  wsP.getColumn(4).width = 12; // Edificio
-  wsP.getColumn(5).width = 12; // Depto
-  wsP.getColumn(6).width = 22; // Fraccionamiento
-  serviciosActivos.forEach((_, idx) => {
-    wsP.getColumn(7 + idx).width = 20; // Servicios dinámicos
-  });
-  wsP.getColumn(7 + serviciosActivos.length).width = 30; // Concepto
-  wsP.getColumn(8 + serviciosActivos.length).width = 18; // Método
-  wsP.getColumn(9 + serviciosActivos.length).width = 24; // Estado
-  wsP.getColumn(10 + serviciosActivos.length).width = 16; // Importe
-
-  wsP.views = [{ state: 'frozen', xSplit: 0, ySplit: 3 }];
-}
-
-function agregarHojaEstadoServicios(wb: ExcelJS.Workbook, items: EstadoServicioReporteItem[] = []) {
-  const ws = wb.addWorksheet('Estado servicios');
-  const totalCols = 8;
-  agregarLogo(wb, ws, totalCols);
-  ws.mergeCells(1, 1, 1, totalCols);
-  ws.getCell('A1').value = 'Estado de cargos por servicio';
-  ws.getCell('A1').font = { bold: true, size: 14, color: { argb: `FF${COLOR_HEADER}` } };
-  ws.getCell('A1').alignment = { horizontal: 'center', vertical: 'middle' };
-  ws.getRow(1).height = 32;
-  ws.mergeCells(2, 1, 2, totalCols);
-  ws.getCell('A2').value = 'Detalle por residente, periodo y servicio';
-  ws.getCell('A2').font = { size: 10, color: { argb: 'FF6B7280' } };
-  ws.getCell('A2').alignment = { horizontal: 'center' };
-  ws.addRow([]);
-
-  const header = ws.addRow(['Periodo', 'Residente', 'Edificio', 'Depto.', 'Fraccionamiento', 'Servicio', 'Estado', 'Importe']);
-  header.eachCell(cell => {
-    cell.fill = headerFill(COLOR_HEADER);
-    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border = border();
-  });
-
-  const ordenados = [...items].sort((a, b) => a.anio - b.anio || a.mes - b.mes
-    || a.servicio.localeCompare(b.servicio, 'es')
-    || a.residenteNombre.localeCompare(b.residenteNombre, 'es'));
-  if (ordenados.length === 0) {
-    const row = ws.addRow(['Sin cargos de servicios en el periodo', '', '', '', '', '', '', '']);
-    ws.mergeCells(row.number, 1, row.number, totalCols);
-    row.getCell(1).alignment = { horizontal: 'center' };
-    row.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    ordenados.forEach((item, index) => {
-      const row = ws.addRow([
-        `${MESES_FULL[item.mes - 1] ?? `Mes ${item.mes}`} ${item.anio}`,
-        escapeExcelFormula(item.residenteNombre),
-        escapeExcelFormula(item.edificio || '-'),
-        escapeExcelFormula(item.departamento || '-'),
-        escapeExcelFormula(item.fraccionamiento),
-        escapeExcelFormula(item.servicio),
-        escapeExcelFormula(formatEstado(item.estado)),
-        Number(item.monto),
-      ]);
-      row.eachCell({ includeEmpty: true }, (cell, column) => {
-        cell.fill = headerFill(index % 2 ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border = border();
-        cell.alignment = { horizontal: [2, 5, 6].includes(column) ? 'left' : 'center', vertical: 'middle' };
-        cell.font = { size: 10 };
-        if (column === 8) {
-          cell.numFmt = '"$"#,##0.00';
-          cell.alignment = { horizontal: 'right', vertical: 'middle' };
-        }
-      });
-    });
-    ws.autoFilter = { from: 'A4', to: `H${3 + ordenados.length}` };
-  }
-  [18, 28, 12, 12, 24, 20, 16, 16].forEach((width, index) => { ws.getColumn(index + 1).width = width; });
-  ws.views = [{ state: 'frozen', xSplit: 0, ySplit: 3 }];
-}
-
 
 // ─────────────────────────────────────────────────────────────────
 // REPORTE DE RESIDENTES
@@ -673,6 +302,668 @@ export async function generarReporteResidentesExcel(params: {
   return Buffer.from(await wb.xlsx.writeBuffer() as ArrayBuffer);
 }
 
+interface ServicioResumenRow {
+  servicio: string;
+  esperado: number;
+  cobrado: number;
+  pendiente: number;
+}
+
+function normalizarNombreServicio(nombre: string): string {
+  const clean = nombre.trim();
+  if (!clean) return 'Servicio';
+  if (clean.toLowerCase() === 'agua' || clean.toLowerCase().includes('bomba')) {
+    return 'Mantenimiento de bomba';
+  }
+  return clean;
+}
+
+function ordenarServicios(nombres: Iterable<string>): string[] {
+  return Array.from(new Set(nombres)).sort((a, b) => {
+    if (a === 'Mantenimiento de bomba') return -1;
+    if (b === 'Mantenimiento de bomba') return 1;
+    return a.localeCompare(b, 'es');
+  });
+}
+
+function calcularResumenPorServicio(params: {
+  estadoServicios?: EstadoServicioReporteItem[];
+  totalesPorServicio?: TotalPorServicio[];
+  pagos?: PagoReporteItem[];
+  serviciosActivos?: string[];
+}): ServicioResumenRow[] {
+  const mapa = new Map<string, ServicioResumenRow>();
+  const ensure = (rawName: string): ServicioResumenRow => {
+    const servicio = normalizarNombreServicio(rawName);
+    let row = mapa.get(servicio);
+    if (!row) {
+      row = { servicio, esperado: 0, cobrado: 0, pendiente: 0 };
+      mapa.set(servicio, row);
+    }
+    return row;
+  };
+
+  for (const s of params.serviciosActivos ?? []) {
+    ensure(s);
+  }
+
+  const estados = params.estadoServicios ?? [];
+  if (estados.length > 0) {
+    for (const item of estados) {
+      const row = ensure(item.servicio);
+      const monto = Number(item.monto) || 0;
+      row.esperado += monto;
+      if (item.estado === 'pagado') {
+        row.cobrado += monto;
+      } else if (item.estado === 'pendiente') {
+        row.pendiente += monto;
+      }
+    }
+  } else {
+    // Respaldo cuando un test unitario invoca el generador solo con totalesPorServicio/pagos
+    for (const t of params.totalesPorServicio ?? []) {
+      const row = ensure(t.servicio);
+      row.cobrado += Number(t.total) || 0;
+      row.esperado += Number(t.total) || 0;
+    }
+    if ((params.totalesPorServicio ?? []).length === 0) {
+      for (const p of params.pagos ?? []) {
+        if (p.estado === 'pagado') {
+          const row = ensure(p.servicio);
+          row.cobrado += Number(p.monto) || 0;
+          row.esperado += Number(p.monto) || 0;
+        }
+      }
+    }
+  }
+
+  return ordenarServicios(mapa.keys()).map((k) => mapa.get(k)!);
+}
+
+function calcularPendientePorEdificio(estadoServicios?: EstadoServicioReporteItem[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const item of estadoServicios ?? []) {
+    if (item.estado === 'pendiente') {
+      const ed = item.edificio ?? '';
+      map.set(ed, (map.get(ed) ?? 0) + (Number(item.monto) || 0));
+    }
+  }
+  return map;
+}
+
+function agregarHojaResumen(
+  wb: ExcelJS.Workbook,
+  params: {
+    fraccionamiento: string;
+    periodoLabel: string;
+    generadoEn: Date;
+    totalEsperado: number;
+    totalCobrado: number;
+    totalPendiente: number;
+    saldoCaja: number;
+    porcentajeCobranza: number;
+    totalGastos: number;
+    totalIngresosAdicionales: number;
+    porEdificio: EdificioFinanciero[];
+    serviciosResumen: ServicioResumenRow[];
+    pendientePorEdificio: Map<string, number>;
+  },
+) {
+  const wsR = wb.addWorksheet('Resumen');
+  agregarLogo(wb, wsR, 6);
+
+  wsR.mergeCells('A1:F1');
+  const t = wsR.getCell('A1');
+  t.value = `Reporte Financiero — ${params.fraccionamiento}`;
+  t.font = { bold: true, size: 16, color: { argb: 'FF' + COLOR_HEADER } };
+  t.alignment = { horizontal: 'center', vertical: 'middle' };
+  wsR.getRow(1).height = 36;
+
+  wsR.mergeCells('A2:F2');
+  const sub = wsR.getCell('A2');
+  sub.value = `Período: ${params.periodoLabel}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`;
+  sub.font = { size: 10, color: { argb: 'FF6B7280' } };
+  sub.alignment = { horizontal: 'center' };
+  wsR.getRow(2).height = 20;
+
+  wsR.addRow([]);
+
+  // 1. Indicadores principales (4 KPIs + % Cobranza + Gastos/Ingresos solo si > 0)
+  const kpis: Array<[string, number, string]> = [
+    ['Esperado',      params.totalEsperado,      '"$"#,##0.00'],
+    ['Cobrado',       params.totalCobrado,       '"$"#,##0.00'],
+    ['Pendiente',     params.totalPendiente,     '"$"#,##0.00'],
+    ['Saldo de caja', params.saldoCaja,          '"$"#,##0.00'],
+    ['% Cobranza',    params.porcentajeCobranza, '0.0"%"'],
+  ];
+  if (params.totalGastos > 0) {
+    kpis.push(['Gastos', params.totalGastos, '"$"#,##0.00']);
+  }
+  if (params.totalIngresosAdicionales > 0) {
+    kpis.push(['Ingresos adicionales', params.totalIngresosAdicionales, '"$"#,##0.00']);
+  }
+
+  const kpiHeader = wsR.addRow(['Indicador', 'Valor']);
+  kpiHeader.height = 20;
+  kpiHeader.eachCell((cell) => {
+    cell.fill = headerFill(COLOR_HEADER);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = border();
+  });
+
+  kpis.forEach(([label, value, fmt], i) => {
+    const row = wsR.addRow([label, value]);
+    row.height = 19;
+    const isAlt = i % 2 === 1;
+    row.getCell(1).fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+    row.getCell(1).font = { bold: true, size: 10 };
+    row.getCell(1).border = border();
+    row.getCell(1).alignment = { vertical: 'middle' };
+    row.getCell(2).fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+    row.getCell(2).numFmt = fmt;
+    row.getCell(2).border = border();
+    row.getCell(2).alignment = { horizontal: 'right', vertical: 'middle' };
+    if (label === 'Cobrado' || label === 'Saldo de caja') {
+      row.getCell(2).font = { bold: true, color: { argb: params.saldoCaja >= 0 ? 'FF065F46' : 'FF991B1B' }, size: 10 };
+    } else if (label === 'Pendiente' && value > 0) {
+      row.getCell(2).font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+    } else if (label === 'Gastos') {
+      row.getCell(2).font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+    } else {
+      row.getCell(2).font = { bold: true, size: 10 };
+    }
+  });
+
+  wsR.addRow([]);
+
+  // 2. Desglose por servicio (Esperado, Cobrado, Pendiente)
+  const srvTitle = wsR.addRow(['Desglose por servicio']);
+  srvTitle.getCell(1).font = { bold: true, size: 11, color: { argb: 'FF' + COLOR_HEADER } };
+  const srvHeader = wsR.addRow(['Servicio', 'Esperado', 'Cobrado', 'Pendiente']);
+  srvHeader.height = 20;
+  srvHeader.eachCell((cell) => {
+    cell.fill = headerFill(COLOR_HEADER);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = border();
+  });
+
+  params.serviciosResumen.forEach((s, i) => {
+    const row = wsR.addRow([escapeExcelFormula(s.servicio), s.esperado, s.cobrado, s.pendiente]);
+    row.height = 18;
+    const isAlt = i % 2 === 1;
+    row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+      cell.fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+      cell.border = border();
+      cell.font = { size: 10 };
+      if (colNum === 1) {
+        cell.alignment = { horizontal: 'left', vertical: 'middle' };
+      } else {
+        cell.numFmt = '"$"#,##0.00';
+        cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      }
+      if (colNum === 3) cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
+      if (colNum === 4 && s.pendiente > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+    });
+  });
+
+  const totSrvEsp = params.serviciosResumen.reduce((s, r) => s + r.esperado, 0);
+  const totSrvCob = params.serviciosResumen.reduce((s, r) => s + r.cobrado, 0);
+  const totSrvPen = params.serviciosResumen.reduce((s, r) => s + r.pendiente, 0);
+  const srvTotal = wsR.addRow(['Total', totSrvEsp, totSrvCob, totSrvPen]);
+  srvTotal.height = 20;
+  srvTotal.eachCell({ includeEmpty: true }, (cell, colNum) => {
+    cell.fill = headerFill('DBEAFE');
+    cell.font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
+    cell.border = border();
+    cell.alignment = { horizontal: colNum === 1 ? 'left' : 'right', vertical: 'middle' };
+    if (colNum > 1) cell.numFmt = '"$"#,##0.00';
+  });
+
+  wsR.addRow([]);
+
+  // 3. Cobranza por edificio (Cuentas, Pagaron, Morosos, Cobrado, Pendiente)
+  const edTitle = wsR.addRow(['Cobranza por edificio']);
+  edTitle.getCell(1).font = { bold: true, size: 11, color: { argb: 'FF' + COLOR_HEADER } };
+  const edHeader = wsR.addRow(['Edificio', 'Cuentas', 'Pagaron', 'Morosos', 'Cobrado', 'Pendiente']);
+  edHeader.height = 20;
+  edHeader.eachCell((cell) => {
+    cell.fill = headerFill(COLOR_HEADER);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = border();
+  });
+
+  let sumCuentas = 0;
+  let sumPagaron = 0;
+  let sumMorosos = 0;
+  let sumCobradoEd = 0;
+  let sumPendienteEd = 0;
+
+  params.porEdificio.forEach((ed, i) => {
+    const cuentas = ed.residentesActivos + ed.residentesMorosos;
+    const pendienteEd = params.pendientePorEdificio.get(ed.edificio) ?? 0;
+    sumCuentas += cuentas;
+    sumPagaron += ed.residentesActivos;
+    sumMorosos += ed.residentesMorosos;
+    sumCobradoEd += ed.totalPagado;
+    sumPendienteEd += pendienteEd;
+
+    const row = wsR.addRow([
+      `Edif. ${ed.edificio}`,
+      cuentas,
+      ed.residentesActivos,
+      ed.residentesMorosos,
+      ed.totalPagado,
+      pendienteEd,
+    ]);
+    row.height = 18;
+    const isAlt = i % 2 === 1;
+    row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+      cell.fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+      cell.border = border();
+      cell.font = { size: 10 };
+      if (colNum === 1) {
+        cell.alignment = { horizontal: 'left', vertical: 'middle' };
+      } else if (colNum >= 5) {
+        cell.numFmt = '"$"#,##0.00';
+        cell.alignment = { horizontal: 'right', vertical: 'middle' };
+      } else {
+        cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      }
+      if (colNum === 4 && ed.residentesMorosos > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+      if (colNum === 5) cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
+      if (colNum === 6 && pendienteEd > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+    });
+  });
+
+  const edTotal = wsR.addRow(['Total', sumCuentas, sumPagaron, sumMorosos, sumCobradoEd, sumPendienteEd]);
+  edTotal.height = 20;
+  edTotal.eachCell({ includeEmpty: true }, (cell, colNum) => {
+    cell.fill = headerFill('DBEAFE');
+    cell.font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
+    cell.border = border();
+    cell.alignment = { horizontal: colNum === 1 ? 'left' : colNum >= 5 ? 'right' : 'center', vertical: 'middle' };
+    if (colNum >= 5) cell.numFmt = '"$"#,##0.00';
+  });
+
+  [28, 16, 16, 16, 16, 16].forEach((w, idx) => { wsR.getColumn(idx + 1).width = w; });
+}
+
+function agregarHojaCobranza(
+  wb: ExcelJS.Workbook,
+  params: {
+    fraccionamiento: string;
+    periodoLabel: string;
+    generadoEn: Date;
+    estadoServicios?: EstadoServicioReporteItem[];
+    serviciosActivos?: string[];
+  },
+) {
+  const ws = wb.addWorksheet('Cobranza');
+  const items = params.estadoServicios ?? [];
+  const serviciosSet = new Set<string>(
+    (params.serviciosActivos ?? []).map(normalizarNombreServicio),
+  );
+  for (const it of items) {
+    serviciosSet.add(normalizarNombreServicio(it.servicio));
+  }
+  const serviciosCols = ordenarServicios(serviciosSet);
+  const totalCols = 2 + serviciosCols.length + 2; // Cuenta, Residente, ...servicios, Total, Adeudo
+  agregarLogo(wb, ws, totalCols);
+
+  ws.mergeCells(1, 1, 1, totalCols);
+  const t = ws.getCell('A1');
+  t.value = `Cobranza por Cuenta — ${params.fraccionamiento}`;
+  t.font = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
+  t.alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(1).height = 34;
+
+  ws.mergeCells(2, 1, 2, totalCols);
+  const sub = ws.getCell('A2');
+  sub.value = `Período: ${params.periodoLabel}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`;
+  sub.font = { size: 10, color: { argb: 'FF6B7280' } };
+  sub.alignment = { horizontal: 'center' };
+  ws.getRow(2).height = 20;
+
+  ws.addRow([]);
+
+  const headers = ['Cuenta', 'Residente', ...serviciosCols, 'Total', 'Adeudo'];
+  const hRow = ws.addRow(headers);
+  hRow.height = 22;
+  hRow.eachCell((cell) => {
+    cell.fill = headerFill(COLOR_HEADER);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+    cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+    cell.border = border();
+  });
+
+  if (items.length === 0) {
+    const emptyRow = ws.addRow(['Sin cuentas registradas en el período']);
+    ws.mergeCells(emptyRow.number, 1, emptyRow.number, totalCols);
+    emptyRow.getCell(1).alignment = { horizontal: 'center' };
+    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
+  } else {
+    type CuentaAcc = {
+      cuenta: string;
+      residente: string;
+      servicios: Map<string, { pagado: number; pendiente: number }>;
+      totalCobrado: number;
+      adeudo: number;
+    };
+    const cuentas = new Map<string, CuentaAcc>();
+
+    for (const it of items) {
+      const ed = it.edificio ?? '';
+      const dep = it.departamento ?? '';
+      const cuenta = ed && dep ? `${ed}-${dep}` : ed || dep || 'Sin vivienda';
+      const key = `${cuenta}::${it.residenteNombre}`;
+      let acc = cuentas.get(key);
+      if (!acc) {
+        acc = {
+          cuenta,
+          residente: it.residenteNombre,
+          servicios: new Map(),
+          totalCobrado: 0,
+          adeudo: 0,
+        };
+        cuentas.set(key, acc);
+      }
+      const srvName = normalizarNombreServicio(it.servicio);
+      const cell = acc.servicios.get(srvName) ?? { pagado: 0, pendiente: 0 };
+      const monto = Number(it.monto) || 0;
+      if (it.estado === 'pagado') {
+        cell.pagado += monto;
+        acc.totalCobrado += monto;
+      } else if (it.estado === 'pendiente') {
+        cell.pendiente += monto;
+        acc.adeudo += monto;
+      }
+      acc.servicios.set(srvName, cell);
+    }
+
+    const sortedCuentas = Array.from(cuentas.values()).sort((a, b) =>
+      a.cuenta.localeCompare(b.cuenta, 'es', { numeric: true }),
+    );
+
+    let granTotalCobrado = 0;
+    let granTotalAdeudo = 0;
+
+    sortedCuentas.forEach((acc, i) => {
+      granTotalCobrado += acc.totalCobrado;
+      granTotalAdeudo += acc.adeudo;
+
+      const srvCells = serviciosCols.map((srv) => {
+        const st = acc.servicios.get(srv);
+        if (!st) return '—';
+        if (st.pendiente > 0) return st.pendiente;
+        if (st.pagado > 0) return '✓';
+        return '—';
+      });
+
+      const row = ws.addRow([
+        escapeExcelFormula(acc.cuenta),
+        escapeExcelFormula(acc.residente),
+        ...srvCells,
+        acc.totalCobrado,
+        acc.adeudo,
+      ]);
+      row.height = 19;
+      const isAlt = i % 2 === 1;
+      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        cell.fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+        cell.border = border();
+        cell.font = { size: 10 };
+        if (colNum <= 2) {
+          cell.alignment = { horizontal: 'left', vertical: 'middle' };
+        } else if (colNum >= totalCols - 1) {
+          cell.numFmt = '"$"#,##0.00';
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
+          if (colNum === totalCols - 1) cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
+          if (colNum === totalCols && acc.adeudo > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+        } else if (cell.value === '✓') {
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 11 };
+          cell.fill = headerFill(COLOR_PAGADO);
+        } else if (typeof cell.value === 'number') {
+          cell.numFmt = '"$"#,##0.00';
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
+          cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+          cell.fill = headerFill(COLOR_NO_PAGO);
+        } else {
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+          cell.font = { color: { argb: 'FF9CA3AF' }, size: 10 };
+        }
+      });
+    });
+
+    const totalRow = ws.addRow([
+      'TOTAL',
+      `${sortedCuentas.length} cuentas`,
+      ...serviciosCols.map(() => ''),
+      granTotalCobrado,
+      granTotalAdeudo,
+    ]);
+    totalRow.height = 21;
+    totalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
+      cell.fill = headerFill('DBEAFE');
+      cell.font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
+      cell.border = border();
+      cell.alignment = { horizontal: colNum <= 2 ? 'left' : 'right', vertical: 'middle' };
+      if (colNum >= totalCols - 1) cell.numFmt = '"$"#,##0.00';
+    });
+  }
+
+  ws.getColumn(1).width = 14;
+  ws.getColumn(2).width = 24;
+  for (let c = 3; c <= 2 + serviciosCols.length; c++) {
+    ws.getColumn(c).width = Math.max(14, serviciosCols[c - 3].length + 4);
+  }
+  ws.getColumn(totalCols - 1).width = 14;
+  ws.getColumn(totalCols).width = 14;
+  ws.views = [{ state: 'frozen', xSplit: 2, ySplit: 4 }];
+}
+
+function agregarHojaMovimientos(
+  wb: ExcelJS.Workbook,
+  params: {
+    fraccionamiento: string;
+    periodoLabel: string;
+    generadoEn: Date;
+    pagos?: PagoReporteItem[];
+    gastos?: GastoReporte[];
+    ingresos?: IngresoAdicionalReporte[];
+  },
+) {
+  const ws = wb.addWorksheet('Movimientos');
+  const totalCols = 7;
+  agregarLogo(wb, ws, totalCols);
+
+  ws.mergeCells('A1:G1');
+  const t = ws.getCell('A1');
+  t.value = `Movimientos — ${params.fraccionamiento}`;
+  t.font = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
+  t.alignment = { horizontal: 'center', vertical: 'middle' };
+  ws.getRow(1).height = 34;
+
+  ws.mergeCells('A2:G2');
+  const sub = ws.getCell('A2');
+  sub.value = `Período: ${params.periodoLabel}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`;
+  sub.font = { size: 10, color: { argb: 'FF6B7280' } };
+  sub.alignment = { horizontal: 'center' };
+  ws.getRow(2).height = 20;
+
+  ws.addRow([]);
+
+  const hRow = ws.addRow(['Fecha', 'Tipo', 'Cuenta', 'Concepto', 'Método', 'Folio', 'Importe']);
+  hRow.height = 22;
+  hRow.eachCell((cell) => {
+    cell.fill = headerFill(COLOR_HEADER);
+    cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = border();
+  });
+
+  type MovimientoRow = {
+    fecha: Date;
+    fechaTexto?: string;
+    tipo: 'Pago' | 'Gasto' | 'Ingreso';
+    cuenta: string;
+    concepto: string;
+    metodo: string;
+    folio: string;
+    importe: number;
+  };
+
+  // Agrupar pagos que comparten referencia externa o transacción exacta (residente + método + timestamp)
+  const gruposPago = new Map<string, {
+    fecha: Date;
+    fechaTexto?: string;
+    cuenta: string;
+    servicios: Set<string>;
+    periodos: Set<string>;
+    metodo: string;
+    folios: Set<string>;
+    importe: number;
+  }>();
+
+  for (const p of params.pagos ?? []) {
+    if (p.estado !== 'pagado') continue;
+    const fecha = p.fecha instanceof Date ? p.fecha : new Date(p.fecha);
+    const cuentaBase = p.edificio && p.departamento
+      ? `${p.edificio}-${p.departamento}`
+      : p.edificio || p.departamento || p.residenteNombre;
+    const metodo = formatMetodo(p.metodo);
+    const key = p.referenciaExterna
+      ? `ref:${cuentaBase}:${p.referenciaExterna}`
+      : `tx:${cuentaBase}:${metodo}:${fecha.getTime()}`;
+
+    let grp = gruposPago.get(key);
+    if (!grp) {
+      grp = {
+        fecha,
+        fechaTexto: p.fechaTexto,
+        cuenta: `${cuentaBase} · ${p.residenteNombre}`,
+        servicios: new Set(),
+        periodos: new Set(),
+        metodo,
+        folios: new Set(),
+        importe: 0,
+      };
+      gruposPago.set(key, grp);
+    }
+    grp.servicios.add(normalizarNombreServicio(p.servicio));
+    grp.periodos.add(`${MESES_ES[p.mes - 1]} ${p.anio}`);
+    if (p.folio) grp.folios.add(p.folio);
+    grp.importe += Number(p.monto) || 0;
+  }
+
+  const movimientos: MovimientoRow[] = [];
+
+  for (const grp of gruposPago.values()) {
+    const srvList = Array.from(grp.servicios).join(', ');
+    const perList = Array.from(grp.periodos).join(', ');
+    const folioList = Array.from(grp.folios);
+    const folioTexto = folioList.length <= 2
+      ? folioList.join(', ')
+      : `${folioList[0]} (+${folioList.length - 1})`;
+    movimientos.push({
+      fecha: grp.fecha,
+      fechaTexto: grp.fechaTexto,
+      tipo: 'Pago',
+      cuenta: grp.cuenta,
+      concepto: `${srvList} (${perList})`,
+      metodo: grp.metodo,
+      folio: folioTexto || '—',
+      importe: grp.importe,
+    });
+  }
+
+  for (const g of params.gastos ?? []) {
+    const fecha = g.fecha instanceof Date ? g.fecha : new Date(g.fecha);
+    movimientos.push({
+      fecha,
+      tipo: 'Gasto',
+      cuenta: g.categoria || 'General',
+      concepto: g.concepto,
+      metodo: 'Egreso',
+      folio: '—',
+      importe: -(Number(g.monto) || 0),
+    });
+  }
+
+  for (const ing of params.ingresos ?? []) {
+    const fecha = ing.fecha instanceof Date ? ing.fecha : new Date(ing.fecha);
+    movimientos.push({
+      fecha,
+      tipo: 'Ingreso',
+      cuenta: 'Ingreso adicional',
+      concepto: ing.concepto,
+      metodo: 'Ingreso',
+      folio: '—',
+      importe: Number(ing.monto) || 0,
+    });
+  }
+
+  movimientos.sort((a, b) => a.fecha.getTime() - b.fecha.getTime());
+
+  if (movimientos.length === 0) {
+    const emptyRow = ws.addRow(['Sin movimientos registrados en el período']);
+    ws.mergeCells(emptyRow.number, 1, emptyRow.number, totalCols);
+    emptyRow.getCell(1).alignment = { horizontal: 'center' };
+    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
+  } else {
+    let totalImporte = 0;
+    movimientos.forEach((m, i) => {
+      totalImporte += m.importe;
+      const fechaStr = m.fechaTexto ?? m.fecha.toLocaleDateString('es-MX', { day: '2-digit', month: '2-digit', year: 'numeric' });
+      const row = ws.addRow([
+        fechaStr,
+        m.tipo,
+        escapeExcelFormula(m.cuenta),
+        escapeExcelFormula(m.concepto),
+        escapeExcelFormula(m.metodo),
+        escapeExcelFormula(m.folio),
+        m.importe,
+      ]);
+      row.height = 19;
+      const isAlt = i % 2 === 1;
+      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        cell.fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+        cell.border = border();
+        cell.font = { size: 10 };
+        if (colNum === 1 || colNum === 2 || colNum === 5) {
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        } else if (colNum === 7) {
+          cell.numFmt = '"$"#,##0.00;-"$"#,##0.00;"$"0.00';
+          cell.alignment = { horizontal: 'right', vertical: 'middle' };
+          cell.font = {
+            bold: true,
+            color: { argb: m.tipo === 'Gasto' ? 'FF991B1B' : 'FF065F46' },
+            size: 10,
+          };
+        } else {
+          cell.alignment = { horizontal: 'left', vertical: 'middle' };
+        }
+      });
+    });
+
+    const totRow = ws.addRow(['TOTAL', `${movimientos.length} mov.`, '', '', '', '', totalImporte]);
+    totRow.height = 21;
+    totRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
+      cell.fill = headerFill('DBEAFE');
+      cell.font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
+      cell.border = border();
+      cell.alignment = { horizontal: colNum === 7 ? 'right' : colNum === 1 ? 'left' : 'center', vertical: 'middle' };
+      if (colNum === 7) cell.numFmt = '"$"#,##0.00;-"$"#,##0.00;"$"0.00';
+    });
+  }
+
+  [13, 10, 26, 38, 15, 22, 15].forEach((w, idx) => { ws.getColumn(idx + 1).width = w; });
+  ws.views = [{ state: 'frozen', ySplit: 4 }];
+}
+
 // ─────────────────────────────────────────────────────────────────
 // REPORTE FINANCIERO
 // ─────────────────────────────────────────────────────────────────
@@ -727,274 +1018,52 @@ export async function generarReporteFinancieroExcel(params: {
   wb.created = params.generadoEn;
 
   const mesNombre = MESES_ES[params.mes - 1];
+  const periodoLabel = `${mesNombre} ${params.anio}`;
+  const serviciosResumen = calcularResumenPorServicio({
+    estadoServicios: params.estadoServicios,
+    totalesPorServicio: params.totalesPorServicio,
+    pagos: params.pagos,
+    serviciosActivos: params.serviciosActivos,
+  });
+  const pendientePorEdificio = calcularPendientePorEdificio(params.estadoServicios);
+  const totalIngresosAdicionales = params.totalIngresosAdicionales
+    ?? (params.ingresos ?? []).reduce((s, ing) => s + Number(ing.monto), 0);
 
-  // ════════════════════════════════════════════
-  // Hoja 1: Resumen  (2 columnas de datos)
-  // ════════════════════════════════════════════
-  const wsR = wb.addWorksheet('Resumen');
-  agregarLogo(wb, wsR, 3); // logo en col D (índice 3), fuera del merge A1:C1
-  wsR.mergeCells('A1:C1');
-  const t = wsR.getCell('A1');
-  t.value = `Reporte Financiero — ${params.fraccionamiento}`;
-  t.font  = { bold: true, size: 16, color: { argb: 'FF' + COLOR_HEADER } };
-  t.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsR.getRow(1).height = 36;
-
-  wsR.mergeCells('A2:C2');
-  const sub = wsR.getCell('A2');
-  sub.value = `Período: ${mesNombre} ${params.anio}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`;
-  sub.font  = { size: 10, color: { argb: 'FF6B7280' } };
-  sub.alignment = { horizontal: 'center' };
-  wsR.getRow(2).height = 20;
-
-  wsR.addRow([]);
-
-  const serviceKpis: [string, string | number, string][] = (params.totalesPorServicio ?? []).map(s => [
-    `    · ${s.servicio}`,
-    s.total,
-    '"$"#,##0.00',
-  ]);
-
-  const totalInsumos = (params.gastos ?? [])
-    .filter(g => g.categoria?.toLowerCase() === 'insumos')
-    .reduce((s, g) => s + Number(g.monto), 0);
-
-  const kpis: [string, string | number, string][] = [
-    ['Total Recaudado',         params.totalRecaudado,                     '"$"#,##0.00'],
-    ['  · Pagos registrados',   params.totalPagos ?? params.totalRecaudado, '"$"#,##0.00'],
-    ['Cargos esperados',        params.totalEsperadoCargos ?? 0,            '"$"#,##0.00'],
-    ['Saldo pendiente',         params.saldoPendiente ?? 0,                 '"$"#,##0.00'],
-    ...serviceKpis,
-    ['Total Gastos',            params.totalGastos,                        '"$"#,##0.00'],
-    ['  · Insumos',             totalInsumos,                              '"$"#,##0.00'],
-    ['Saldo',                   params.saldo,                              '"$"#,##0.00'],
-    ['% Cobranza',              params.porcentajeCobranza,                 '0.0"%"'],
-    ['Total Residentes',        params.totalResidentes,                    '0'],
-    ['Pagaron',                 params.totalPagaron,                       '0'],
-    ['Morosos',                 params.totalMorosos,                       '0'],
-  ];
-
-  const kpiHeader = wsR.addRow(['Indicador', 'Valor']);
-  kpiHeader.height = 20;
-  kpiHeader.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
+  // Hoja 1: Resumen
+  agregarHojaResumen(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    totalEsperado: params.totalEsperadoCargos ?? 0,
+    totalCobrado: params.totalRecaudado,
+    totalPendiente: params.saldoPendiente ?? 0,
+    saldoCaja: params.saldo,
+    porcentajeCobranza: params.porcentajeCobranza,
+    totalGastos: params.totalGastos,
+    totalIngresosAdicionales,
+    porEdificio: params.porEdificio,
+    serviciosResumen,
+    pendientePorEdificio,
   });
 
-  kpis.forEach(([label, value, fmt], i) => {
-    const row = wsR.addRow([label, value]);
-    row.height = 20;
-    const isAlt = i % 2 === 1;
-    row.getCell(1).fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-    row.getCell(1).font      = { bold: true, size: 10 };
-    row.getCell(1).border    = border();
-    row.getCell(1).alignment = { vertical: 'middle' };
-    row.getCell(2).fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-    row.getCell(2).numFmt    = fmt;
-    row.getCell(2).border    = border();
-    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
-    if (label === 'Saldo')                 row.getCell(2).font = { bold: true, color: { argb: params.saldo >= 0 ? 'FF065F46' : 'FF991B1B' }, size: 10 };
-    else if (label === 'Total Recaudado')  row.getCell(2).font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
-    else if (label === 'Total Gastos')     row.getCell(2).font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
-    else if (label === '  · Insumos')      { row.getCell(1).font = { size: 9, italic: true }; row.getCell(2).font = { size: 9, italic: true, color: { argb: 'FF991B1B' } }; }
-    else if (label === 'Morosos')          row.getCell(2).font = { bold: true, color: { argb: params.totalMorosos > 0 ? 'FF991B1B' : 'FF374151' }, size: 10 };
-    else if (label.startsWith('    ·'))   { row.getCell(1).font = { size: 8.5, italic: true }; row.getCell(2).font = { size: 8.5, italic: true }; }
-    else if (label.startsWith('  ·'))     { row.getCell(1).font = { size: 9, italic: true }; row.getCell(2).font = { size: 9, italic: true }; }
+  // Hoja 2: Cobranza
+  agregarHojaCobranza(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    estadoServicios: params.estadoServicios,
+    serviciosActivos: params.serviciosActivos,
   });
 
-  wsR.getColumn(1).width = 22;
-  wsR.getColumn(2).width = 18;
-
-  // ════════════════════════════════════════════
-  // Hoja 2: Por Edificio  (5 columnas de datos)
-  // ════════════════════════════════════════════
-  const wsE = wb.addWorksheet('Por Edificio');
-  agregarLogo(wb, wsE, 6); // logo en col G (índice 6), fuera del merge A1:F1
-
-  wsE.mergeCells('A1:F1');
-  const te = wsE.getCell('A1');
-  te.value = `Cobranza por Edificio — ${mesNombre} ${params.anio}`;
-  te.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  te.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsE.getRow(1).height = 36;
-  wsE.addRow([]);
-
-  const ehRow = wsE.addRow(['Edificio', 'Recaudado', 'Pagos', 'Al corriente', 'Morosos']);
-  ehRow.height = 20;
-  ehRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
+  // Hoja 3: Movimientos
+  agregarHojaMovimientos(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    pagos: params.pagos,
+    gastos: params.gastos,
+    ingresos: params.ingresos,
   });
-
-  params.porEdificio.forEach((ed, i) => {
-    const row = wsE.addRow([`Edif. ${ed.edificio}`, ed.totalPagado, ed.cantidadPagos, ed.residentesActivos, ed.residentesMorosos]);
-    row.height = 18;
-    const isAlt = i % 2 === 1;
-    row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      cell.font      = { size: 10 };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 2) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 }; }
-      if (colNum === 5 && ed.residentesMorosos > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
-    });
-  });
-
-  const eTotalRow = wsE.addRow(['TOTAL', params.totalRecaudado, params.totalPagaron, params.totalPagaron, params.totalMorosos]);
-  eTotalRow.height = 20;
-  eTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-    cell.fill      = headerFill('DBEAFE');
-    cell.font      = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
-    cell.border    = border();
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    if (colNum === 1) cell.alignment.horizontal = 'left';
-    if (colNum === 2) cell.numFmt = '"$"#,##0.00';
-  });
-
-  wsE.getColumn(1).width = 14;
-  wsE.getColumn(2).width = 16;
-  wsE.getColumn(3).width = 10;
-  wsE.getColumn(4).width = 14;
-  wsE.getColumn(5).width = 12;
-
-  // ════════════════════════════════════════════
-  // Hoja 3: Pagos Registrados (Consolidado HU-S4-12)
-  // ════════════════════════════════════════════
-  agregarHojaPagos(
-    wb,
-    `Pagos Registrados — ${mesNombre} ${params.anio}`,
-    `Período: ${mesNombre} ${params.anio}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`,
-    params.pagos ?? [],
-    params.serviciosActivos,
-    params.totalesPorServicio,
-  );
-
-
-  // ════════════════════════════════════════════
-  // Hoja 4: Gastos  (4 columnas de datos)
-  // ════════════════════════════════════════════
-  const wsG = wb.addWorksheet('Gastos');
-  agregarLogo(wb, wsG, 5); // logo en col F (índice 5), fuera del merge A1:E1
-
-  wsG.mergeCells('A1:E1');
-  const tg = wsG.getCell('A1');
-  tg.value = `Gastos — ${mesNombre} ${params.anio}`;
-  tg.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  tg.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsG.getRow(1).height = 36;
-  wsG.addRow([]);
-
-  const ghRow = wsG.addRow(['Concepto', 'Categoría', 'Fecha', 'Monto']);
-  ghRow.height = 20;
-  ghRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
-  });
-
-  if (params.gastos.length === 0) {
-    const emptyRow = wsG.addRow(['Sin gastos registrados para este período', '', '', '']);
-    wsG.mergeCells(emptyRow.number, 1, emptyRow.number, 4);
-    emptyRow.getCell(1).alignment = { horizontal: 'center' };
-    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    params.gastos.forEach((g, i) => {
-      const row = wsG.addRow([escapeExcelFormula(g.concepto), escapeExcelFormula(g.categoria), new Date(g.fecha).toLocaleDateString('es-MX'), Number(g.monto)]);
-      row.height = 18;
-      const isAlt = i % 2 === 1;
-      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border    = border();
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.font      = { size: 10 };
-        if (colNum === 1) cell.alignment.horizontal = 'left';
-        if (colNum === 4) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 }; }
-      });
-    });
-
-    const gTotalRow = wsG.addRow(['TOTAL GASTOS', '', '', params.totalGastos]);
-    gTotalRow.height = 20;
-    gTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill('FEE2E2');
-      cell.font      = { bold: true, size: 10, color: { argb: 'FF991B1B' } };
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 4) cell.numFmt = '"$"#,##0.00';
-    });
-  }
-
-  wsG.getColumn(1).width = 30;
-  wsG.getColumn(2).width = 16;
-  wsG.getColumn(3).width = 14;
-  wsG.getColumn(4).width = 14;
-
-  // ════════════════════════════════════════════
-  // Hoja 5: Ingresos Adicionales  (3 columnas)
-  // ════════════════════════════════════════════
-  const wsI = wb.addWorksheet('Ingresos Adicionales');
-  agregarLogo(wb, wsI, 4); // logo en col E (índice 4), fuera del merge A1:D1
-
-  wsI.mergeCells('A1:D1');
-  const ti = wsI.getCell('A1');
-  ti.value = `Ingresos Adicionales — ${mesNombre} ${params.anio}`;
-  ti.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  ti.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsI.getRow(1).height = 36;
-  wsI.addRow([]);
-
-  const ihRow = wsI.addRow(['Concepto', 'Fecha', 'Monto']);
-  ihRow.height = 20;
-  ihRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
-  });
-
-  const ingresos = params.ingresos ?? [];
-  if (ingresos.length === 0) {
-    const emptyRow = wsI.addRow(['Sin ingresos adicionales para este período', '', '']);
-    wsI.mergeCells(emptyRow.number, 1, emptyRow.number, 3);
-    emptyRow.getCell(1).alignment = { horizontal: 'center' };
-    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    ingresos.forEach((ing, i) => {
-      const row = wsI.addRow([escapeExcelFormula(ing.concepto), new Date(ing.fecha).toLocaleDateString('es-MX'), Number(ing.monto)]);
-      row.height = 18;
-      const isAlt = i % 2 === 1;
-      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border    = border();
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.font      = { size: 10 };
-        if (colNum === 1) cell.alignment.horizontal = 'left';
-        if (colNum === 3) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 }; }
-      });
-    });
-
-    const totalIngresos = ingresos.reduce((s, i) => s + Number(i.monto), 0);
-    const iTotalRow = wsI.addRow(['TOTAL INGRESOS ADICIONALES', '', totalIngresos]);
-    iTotalRow.height = 20;
-    iTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill('D1FAE5');
-      cell.font      = { bold: true, size: 10, color: { argb: 'FF065F46' } };
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 3) cell.numFmt = '"$"#,##0.00';
-    });
-  }
-
-  wsI.getColumn(1).width = 35;
-  wsI.getColumn(2).width = 14;
-  wsI.getColumn(3).width = 16;
 
   return Buffer.from(await wb.xlsx.writeBuffer() as ArrayBuffer);
 }
@@ -1050,7 +1119,7 @@ export async function generarReporteFinancieroRangoExcel(params: {
   totalesPorServicio?: TotalPorServicio[];
   serviciosActivos?: string[];
 }): Promise<Buffer> {
-  const ExcelJS  = (await import('exceljs')).default;
+  const ExcelJS = (await import('exceljs')).default;
   const wb = new ExcelJS.Workbook();
   wb.creator = 'SISCO';
   wb.created = params.generadoEn;
@@ -1059,344 +1128,125 @@ export async function generarReporteFinancieroRangoExcel(params: {
     ? `${MESES_ES[params.mesDesde - 1]} ${params.anioDesde}`
     : `${MESES_ES[params.mesDesde - 1]} ${params.anioDesde} — ${MESES_ES[params.mesHasta - 1]} ${params.anioHasta}`;
 
-  // ══════════════════════════════════════
-  // Hoja 1: Resumen general
-  // ══════════════════════════════════════
-  const wsR = wb.addWorksheet('Resumen');
-  agregarLogo(wb, wsR, 3);
+  const totalEsperado = params.totalEsperadoCargos
+    ?? params.porMes.reduce((sum, m) => sum + (m.totalEsperadoCargos ?? 0), 0);
+  const totalPendiente = params.saldoPendiente
+    ?? params.porMes.reduce((sum, m) => sum + (m.saldoPendiente ?? 0), 0);
+  const porcentajeCobranza = totalEsperado > 0
+    ? Math.round((params.totalRecaudado / totalEsperado) * 1000) / 10
+    : 0;
 
-  wsR.mergeCells('A1:C1');
-  const t = wsR.getCell('A1');
-  t.value = `Reporte Financiero — ${params.fraccionamiento}`;
-  t.font  = { bold: true, size: 16, color: { argb: 'FF' + COLOR_HEADER } };
-  t.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsR.getRow(1).height = 36;
+  const serviciosResumen = calcularResumenPorServicio({
+    estadoServicios: params.estadoServicios,
+    totalesPorServicio: params.totalesPorServicio,
+    pagos: params.pagos,
+    serviciosActivos: params.serviciosActivos,
+  });
+  const pendientePorEdificio = calcularPendientePorEdificio(params.estadoServicios);
 
-  wsR.mergeCells('A2:C2');
-  const sub = wsR.getCell('A2');
-  sub.value = `Período: ${periodoLabel}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`;
-  sub.font  = { size: 10, color: { argb: 'FF6B7280' } };
-  sub.alignment = { horizontal: 'center' };
-  wsR.getRow(2).height = 20;
-
-  wsR.addRow([]);
-
-  const serviceKpis: [string, string | number, string][] = (params.totalesPorServicio ?? []).map(s => [
-    `    · ${s.servicio}`,
-    s.total,
-    '"$"#,##0.00',
-  ]);
-
-  const totalInsumos = (params.gastos ?? [])
-    .filter(g => g.categoria?.toLowerCase() === 'insumos')
-    .reduce((s, g) => s + Number(g.monto), 0);
-
-  const kpis: [string, string | number, string][] = [
-    ['Total Recaudado',          params.totalRecaudado,           '"$"#,##0.00'],
-    ['  · Pagos registrados',    params.totalPagos,               '"$"#,##0.00'],
-    ['Cargos esperados',         params.totalEsperadoCargos ?? 0, '"$"#,##0.00'],
-    ['Saldo pendiente',          params.saldoPendiente ?? 0,      '"$"#,##0.00'],
-    ...serviceKpis,
-    ['Total Gastos',             params.totalGastos,              '"$"#,##0.00'],
-    ['  · Insumos',              totalInsumos,                    '"$"#,##0.00'],
-    ['Saldo Acumulado',          params.saldo,                    '"$"#,##0.00'],
-    ['Total Residentes',         params.totalResidentes,          '0'],
-  ];
-
-  const kpiHeader = wsR.addRow(['Indicador', 'Valor']);
-  kpiHeader.height = 20;
-  kpiHeader.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
+  // Hoja 1: Resumen
+  agregarHojaResumen(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    totalEsperado,
+    totalCobrado: params.totalRecaudado,
+    totalPendiente,
+    saldoCaja: params.saldo,
+    porcentajeCobranza,
+    totalGastos: params.totalGastos,
+    totalIngresosAdicionales: params.totalIngresosAdicionales,
+    porEdificio: params.porEdificio,
+    serviciosResumen,
+    pendientePorEdificio,
   });
 
-  kpis.forEach(([label, value, fmt], i) => {
-    const row = wsR.addRow([label, value]);
-    row.height = 20;
-    const isAlt = i % 2 === 1;
-    row.getCell(1).fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-    row.getCell(1).font      = { bold: !label.startsWith('  ·'), size: 10 };
-    row.getCell(1).border    = border();
-    row.getCell(1).alignment = { vertical: 'middle' };
-    row.getCell(2).fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-    row.getCell(2).numFmt    = fmt;
-    row.getCell(2).border    = border();
-    row.getCell(2).alignment = { horizontal: 'center', vertical: 'middle' };
-    if (label === 'Saldo Acumulado')      row.getCell(2).font = { bold: true, color: { argb: params.saldo >= 0 ? 'FF065F46' : 'FF991B1B' }, size: 10 };
-    else if (label === 'Total Recaudado') row.getCell(2).font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
-    else if (label === 'Total Gastos')    row.getCell(2).font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
-    else if (label === '  · Insumos')     { row.getCell(1).font = { size: 9, italic: true }; row.getCell(2).font = { size: 9, italic: true, color: { argb: 'FF991B1B' } }; }
-    else if (label.startsWith('    ·'))  { row.getCell(1).font = { size: 8.5, italic: true }; row.getCell(2).font = { size: 8.5, italic: true }; }
-    else if (label.startsWith('  ·'))    { row.getCell(1).font = { size: 9, italic: true }; row.getCell(2).font = { size: 9, italic: true }; }
+  // Hoja 2: Cobranza
+  agregarHojaCobranza(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    estadoServicios: params.estadoServicios,
+    serviciosActivos: params.serviciosActivos,
   });
 
-  wsR.getColumn(1).width = 26;
-  wsR.getColumn(2).width = 18;
-
-  // ══════════════════════════════════════
-  // Hoja 2: Desglose por mes
-  // ══════════════════════════════════════
-  const wsM = wb.addWorksheet('Por Mes');
-  agregarLogo(wb, wsM, 8);
-
-  wsM.mergeCells('A1:H1');
-  const tm = wsM.getCell('A1');
-  tm.value = `Desglose Mensual — ${periodoLabel}`;
-  tm.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  tm.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsM.getRow(1).height = 32;
-  wsM.addRow([]);
-
-  const mhRow = wsM.addRow(['Período', 'Cargos esperados', 'Pagos confirmados', '# Cobros', 'Total ingresos', 'Saldo pendiente', 'Gastos', 'Saldo de caja']);
-  mhRow.height = 20;
-  mhRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
+  // Hoja 3: Movimientos
+  agregarHojaMovimientos(wb, {
+    fraccionamiento: params.fraccionamiento,
+    periodoLabel,
+    generadoEn: params.generadoEn,
+    pagos: params.pagos,
+    gastos: params.gastos,
+    ingresos: params.ingresos,
   });
 
-  params.porMes.forEach((m, i) => {
-    const row = wsM.addRow([
-      `${MESES_ES[m.mes - 1]} ${m.anio}`,
-      m.totalEsperadoCargos ?? 0,
-      m.totalPagos,
-      m.cantidadPagos,
-      m.totalRecaudado,
-      m.saldoPendiente ?? 0,
-      m.totalGastos,
-      m.saldo,
+  // Hoja 4 (solo si hay más de 1 mes): Tendencia Por Mes
+  if (params.porMes.length > 1) {
+    const wsM = wb.addWorksheet('Por Mes');
+    agregarLogo(wb, wsM, 7);
+
+    wsM.mergeCells('A1:G1');
+    const tm = wsM.getCell('A1');
+    tm.value = `Tendencia Mensual — ${periodoLabel}`;
+    tm.font = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
+    tm.alignment = { horizontal: 'center', vertical: 'middle' };
+    wsM.getRow(1).height = 32;
+    wsM.addRow([]);
+
+    const mhRow = wsM.addRow(['Período', 'Esperado', 'Cobrado', 'Pendiente', 'Gastos', 'Saldo de caja', 'Cuentas pagadas']);
+    mhRow.height = 20;
+    mhRow.eachCell((cell) => {
+      cell.fill = headerFill(COLOR_HEADER);
+      cell.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      cell.border = border();
+    });
+
+    params.porMes.forEach((m, i) => {
+      const row = wsM.addRow([
+        `${MESES_ES[m.mes - 1]} ${m.anio}`,
+        m.totalEsperadoCargos ?? 0,
+        m.totalRecaudado,
+        m.saldoPendiente ?? 0,
+        m.totalGastos,
+        m.saldo,
+        m.cantidadPagos,
+      ]);
+      row.height = 18;
+      const isAlt = i % 2 === 1;
+      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        cell.fill = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
+        cell.border = border();
+        cell.alignment = { horizontal: colNum === 1 ? 'left' : colNum === 7 ? 'center' : 'right', vertical: 'middle' };
+        cell.font = { size: 10 };
+        if (colNum >= 2 && colNum <= 6) cell.numFmt = '"$"#,##0.00';
+        if (colNum === 3) cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
+        if (colNum === 4 && (m.saldoPendiente ?? 0) > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
+        if (colNum === 5 && m.totalGastos > 0) cell.font = { color: { argb: 'FF991B1B' }, size: 10 };
+        if (colNum === 6) cell.font = { bold: true, color: { argb: m.saldo >= 0 ? 'FF065F46' : 'FF991B1B' }, size: 10 };
+      });
+    });
+
+    const mTotalRow = wsM.addRow([
+      'TOTAL',
+      totalEsperado,
+      params.totalRecaudado,
+      totalPendiente,
+      params.totalGastos,
+      params.saldo,
+      params.porMes.reduce((s, m) => s + m.cantidadPagos, 0),
     ]);
-    row.height = 18;
-    const isAlt = i % 2 === 1;
-    row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      cell.font      = { size: 10 };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if ([2, 3, 5, 6, 7, 8].includes(colNum)) cell.numFmt = '"$"#,##0.00';
-      if (colNum === 5) cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 };
-      if (colNum === 7 && m.totalGastos > 0) cell.font = { color: { argb: 'FF991B1B' }, size: 10 };
-      if (colNum === 8) {
-        cell.numFmt = '"$"#,##0.00';
-        cell.font   = { bold: true, color: { argb: m.saldo >= 0 ? 'FF065F46' : 'FF991B1B' }, size: 10 };
-      }
-    });
-  });
-
-  const mTotalRow = wsM.addRow([
-    'TOTAL',
-    params.totalEsperadoCargos ?? params.porMes.reduce((sum, m) => sum + (m.totalEsperadoCargos ?? 0), 0),
-    params.totalPagos,
-    params.porMes.reduce((s, m) => s + m.cantidadPagos, 0),
-    params.totalRecaudado,
-    params.saldoPendiente ?? params.porMes.reduce((sum, m) => sum + (m.saldoPendiente ?? 0), 0),
-    params.totalGastos,
-    params.saldo,
-  ]);
-  mTotalRow.height = 20;
-  mTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-    cell.fill      = headerFill('DBEAFE');
-    cell.font      = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
-    cell.border    = border();
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    if (colNum === 1) cell.alignment.horizontal = 'left';
-    if ([2, 3, 5, 6, 7, 8].includes(colNum)) cell.numFmt = '"$"#,##0.00';
-  });
-
-  [18, 17, 17, 10, 18, 17, 14, 15].forEach((width, index) => { wsM.getColumn(index + 1).width = width; });
-
-  // ══════════════════════════════════════
-  // Hoja 3: Pagos Registrados (Consolidado HU-S4-12)
-  // ══════════════════════════════════════
-  agregarHojaPagos(
-    wb,
-    `Pagos Registrados — ${periodoLabel}`,
-    `Período: ${periodoLabel}   |   Generado: ${params.generadoEn.toLocaleDateString('es-MX', { day: '2-digit', month: 'long', year: 'numeric' })}`,
-    params.pagos ?? [],
-    params.serviciosActivos,
-    params.totalesPorServicio,
-  );
-  agregarHojaEstadoServicios(wb, params.estadoServicios ?? []);
-
-  // ══════════════════════════════════════
-  // Hoja 4: Por Edificio (acumulado)
-  // ══════════════════════════════════════
-  const wsE = wb.addWorksheet('Por Edificio');
-  agregarLogo(wb, wsE, 6);
-
-  wsE.mergeCells('A1:F1');
-  const te = wsE.getCell('A1');
-  te.value = `Cobranza por Edificio — ${periodoLabel}`;
-  te.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  te.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsE.getRow(1).height = 32;
-  wsE.addRow([]);
-
-  const ehRow = wsE.addRow(['Edificio', 'Recaudado', '# Pagos', 'Al corriente', 'Morosos']);
-  ehRow.height = 20;
-  ehRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
-  });
-
-  params.porEdificio.forEach((ed, i) => {
-    const row = wsE.addRow([`Edif. ${ed.edificio}`, ed.totalPagado, ed.cantidadPagos, ed.residentesActivos, ed.residentesMorosos]);
-    row.height = 18;
-    const isAlt = i % 2 === 1;
-    row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      cell.font      = { size: 10 };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 2) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 }; }
-      if (colNum === 5 && ed.residentesMorosos > 0) cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 };
-    });
-  });
-
-  wsE.getColumn(1).width = 14;
-  wsE.getColumn(2).width = 16;
-  wsE.getColumn(3).width = 10;
-  wsE.getColumn(4).width = 14;
-  wsE.getColumn(5).width = 12;
-
-  // ══════════════════════════════════════
-  // Hoja 5: Gastos (todos en el rango)
-  // ══════════════════════════════════════
-  const wsG = wb.addWorksheet('Gastos');
-  agregarLogo(wb, wsG, 6);
-
-  wsG.mergeCells('A1:F1');
-  const tg = wsG.getCell('A1');
-  tg.value = `Gastos — ${periodoLabel}`;
-  tg.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  tg.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsG.getRow(1).height = 32;
-  wsG.addRow([]);
-
-  const ghRow = wsG.addRow(['Período', 'Concepto', 'Categoría', 'Fecha', 'Monto']);
-  ghRow.height = 20;
-  ghRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
-  });
-
-  if (params.gastos.length === 0) {
-    const emptyRow = wsG.addRow(['Sin gastos registrados en el período', '', '', '', '']);
-    wsG.mergeCells(emptyRow.number, 1, emptyRow.number, 5);
-    emptyRow.getCell(1).alignment = { horizontal: 'center' };
-    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    params.gastos.forEach((g, i) => {
-      const row = wsG.addRow([
-        `${MESES_ES[g.mes - 1]} ${g.anio}`,
-        escapeExcelFormula(g.concepto),
-        escapeExcelFormula(g.categoria),
-        new Date(g.fecha).toLocaleDateString('es-MX'),
-        Number(g.monto),
-      ]);
-      row.height = 18;
-      const isAlt = i % 2 === 1;
-      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border    = border();
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.font      = { size: 10 };
-        if ([1, 2].includes(colNum)) cell.alignment.horizontal = 'left';
-        if (colNum === 5) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF991B1B' }, size: 10 }; }
-      });
+    mTotalRow.height = 20;
+    mTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
+      cell.fill = headerFill('DBEAFE');
+      cell.font = { bold: true, size: 10, color: { argb: 'FF1E40AF' } };
+      cell.border = border();
+      cell.alignment = { horizontal: colNum === 1 ? 'left' : colNum === 7 ? 'center' : 'right', vertical: 'middle' };
+      if (colNum >= 2 && colNum <= 6) cell.numFmt = '"$"#,##0.00';
     });
 
-    const gTotalRow = wsG.addRow(['TOTAL GASTOS', '', '', '', params.totalGastos]);
-    gTotalRow.height = 20;
-    gTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill('FEE2E2');
-      cell.font      = { bold: true, size: 10, color: { argb: 'FF991B1B' } };
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 5) cell.numFmt = '"$"#,##0.00';
-    });
+    [16, 15, 15, 15, 14, 15, 15].forEach((width, index) => { wsM.getColumn(index + 1).width = width; });
   }
-
-  wsG.getColumn(1).width = 14;
-  wsG.getColumn(2).width = 30;
-  wsG.getColumn(3).width = 16;
-  wsG.getColumn(4).width = 14;
-  wsG.getColumn(5).width = 14;
-
-  // ══════════════════════════════════════
-  // Hoja 6: Ingresos Adicionales (todos)
-  // ══════════════════════════════════════
-  const wsI2 = wb.addWorksheet('Ingresos Adicionales');
-  agregarLogo(wb, wsI2, 5);
-
-  wsI2.mergeCells('A1:E1');
-  const ti = wsI2.getCell('A1');
-  ti.value = `Ingresos Adicionales — ${periodoLabel}`;
-  ti.font  = { bold: true, size: 14, color: { argb: 'FF' + COLOR_HEADER } };
-  ti.alignment = { horizontal: 'center', vertical: 'middle' };
-  wsI2.getRow(1).height = 32;
-  wsI2.addRow([]);
-
-  const ihRow = wsI2.addRow(['Período', 'Concepto', 'Fecha', 'Monto']);
-  ihRow.height = 20;
-  ihRow.eachCell(cell => {
-    cell.fill      = headerFill(COLOR_HEADER);
-    cell.font      = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
-    cell.alignment = { horizontal: 'center', vertical: 'middle' };
-    cell.border    = border();
-  });
-
-  if (params.ingresos.length === 0) {
-    const emptyRow = wsI2.addRow(['Sin ingresos adicionales en el período', '', '', '']);
-    wsI2.mergeCells(emptyRow.number, 1, emptyRow.number, 4);
-    emptyRow.getCell(1).alignment = { horizontal: 'center' };
-    emptyRow.getCell(1).font = { italic: true, color: { argb: 'FF6B7280' } };
-  } else {
-    params.ingresos.forEach((ing, i) => {
-      const row = wsI2.addRow([
-        `${MESES_ES[ing.mes - 1]} ${ing.anio}`,
-        escapeExcelFormula(ing.concepto),
-        new Date(ing.fecha).toLocaleDateString('es-MX'),
-        Number(ing.monto),
-      ]);
-      row.height = 18;
-      const isAlt = i % 2 === 1;
-      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        cell.fill      = headerFill(isAlt ? COLOR_ROW_ALT : COLOR_WHITE);
-        cell.border    = border();
-        cell.alignment = { horizontal: 'center', vertical: 'middle' };
-        cell.font      = { size: 10 };
-        if ([1, 2].includes(colNum)) cell.alignment.horizontal = 'left';
-        if (colNum === 4) { cell.numFmt = '"$"#,##0.00'; cell.font = { bold: true, color: { argb: 'FF065F46' }, size: 10 }; }
-      });
-    });
-
-    const iTotalRow = wsI2.addRow(['TOTAL INGRESOS ADICIONALES', '', '', params.totalIngresosAdicionales]);
-    iTotalRow.height = 20;
-    iTotalRow.eachCell({ includeEmpty: true }, (cell, colNum) => {
-      cell.fill      = headerFill('D1FAE5');
-      cell.font      = { bold: true, size: 10, color: { argb: 'FF065F46' } };
-      cell.border    = border();
-      cell.alignment = { horizontal: 'center', vertical: 'middle' };
-      if (colNum === 1) cell.alignment.horizontal = 'left';
-      if (colNum === 4) cell.numFmt = '"$"#,##0.00';
-    });
-  }
-
-  wsI2.getColumn(1).width = 14;
-  wsI2.getColumn(2).width = 35;
-  wsI2.getColumn(3).width = 14;
-  wsI2.getColumn(4).width = 16;
 
   return Buffer.from(await wb.xlsx.writeBuffer() as ArrayBuffer);
 }
